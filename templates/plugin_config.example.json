@@ -1,0 +1,23 @@
+{
+  "enabled": true,
+  "buffer_max_size": 80,
+  "max_inject_messages": 25,
+  "initial_inject_messages": 15,
+  "max_chars_per_message": 160,
+  "record_bot_replies": true,
+  "bot_display_name": "<BOT_DISPLAY_NAME>",
+  "strip_builtin_group_context": true,
+  "inject_identity_reminder": true,
+  "inject_identity_in_private": true,
+  "partner_ids": [
+    "<PARTNER_OPENID>"
+  ],
+  "partner_label": "亲密伴侣",
+  "partner_hint": "当前发言者是你的亲密伴侣（并非普通群友）。即使在公开群聊中也要立刻认出对方，语气自然熟稔、适当偏袒护短。",
+  "member_hint": "当前发言者是普通群友，请保持公开群聊应有的分寸与距离，勿当作亲密伴侣对待。",
+  "user_profiles_json": "{\"<KNOWN_USER_1_OPENID>\": {\"alias\": \"<KNOWN_USER_1_ALIAS>\", \"note\": \"已备注熟人示例（请替换为脱敏后的关系或特征说明）\"}, \"<KNOWN_USER_2_OPENID>\": {\"alias\": \"<KNOWN_USER_2_ALIAS>\", \"note\": \"群内活跃成员示例（请替换为实际备注说明）\"}}",
+  "group_whitelist": [
+    "<PLATFORM_ID>:<GROUP_ID_A>"
+  ],
+  "group_blacklist": []
+}

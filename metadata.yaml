@@ -1,0 +1,6 @@
+name: astrbot_plugin_group_awareness
+desc: 在开启群聊隔离对话（unique_session）的前提下，提供按真实群号共享的全群围观上下文与基于平台 User ID 的发送者身份强识别
+help: 在 WebUI 插件配置中填写 partner_ids 与可选的 user_profiles_json 即可热生效，无需关闭 unique_session，也不修改 AstrBot 核心配置。
+version: v0.1.0
+author: local
+repo: ""

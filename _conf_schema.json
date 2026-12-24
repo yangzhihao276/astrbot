@@ -1,0 +1,104 @@
+{
+  "enabled": {
+    "description": "启用全群共享视野与身份强识别",
+    "type": "bool",
+    "default": true,
+    "hint": "关闭后插件将立即停用所有群记录与提示词注入，可随时在 WebUI 热切换。"
+  },
+  "buffer_max_size": {
+    "description": "单群环形缓冲区最大消息条数",
+    "type": "int",
+    "default": 80,
+    "hint": "合法范围 [10, 500]，超界自动裁剪。决定单群最多保留多少条近期公开发言（纯内存驻留）。"
+  },
+  "max_inject_messages": {
+    "description": "单次 LLM 请求最多注入的群消息条数",
+    "type": "int",
+    "default": 25,
+    "hint": "合法范围 [1, buffer_max_size]，防止高活跃群聊在单次请求中消耗过多上下文 Token。"
+  },
+  "initial_inject_messages": {
+    "description": "新会话或 /reset 后首次回补的最近群消息条数",
+    "type": "int",
+    "default": 15,
+    "hint": "合法范围 [1, max_inject_messages]，用于新会话首问或执行 /reset 后快速建立近期群聊背景。"
+  },
+  "max_chars_per_message": {
+    "description": "单条群消息记录的最大字符长度",
+    "type": "int",
+    "default": 160,
+    "hint": "合法范围 [20, 2000]，超过上限将自动截断并追加省略号，同时折叠换行为单行。"
+  },
+  "record_bot_replies": {
+    "description": "是否记录机器人自身经 LLM 发出的群回复",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，群内其他成员在隔离会话下也能知晓机器人刚对某位群友说过什么。"
+  },
+  "bot_display_name": {
+    "description": "机器人在群聊流水中的展示名称",
+    "type": "string",
+    "default": "助手",
+    "hint": "在群聊流水记录中标识机器人自身发言，可按实际人设修改为 <BOT_DISPLAY_NAME>，不可为空。"
+  },
+  "strip_builtin_group_context": {
+    "description": "是否自动剥离 AstrBot 内置残缺群聊上下文",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后仅在本次请求中移除宿主内置 group_icl 注入块，避免重复消耗 Token，不修改宿主配置文件。"
+  },
+  "inject_identity_reminder": {
+    "description": "是否注入基于平台 User ID 的发送者身份强识别提示",
+    "type": "bool",
+    "default": true,
+    "hint": "在每次 LLM 请求前注入高权重 <system_reminder> 身份结论，防止长上下文漏认或昵称冒充。"
+  },
+  "inject_identity_in_private": {
+    "description": "是否在私聊中也注入无状态身份识别提示",
+    "type": "bool",
+    "default": true,
+    "hint": "仅当同时开启 inject_identity_reminder 时生效；私聊场景仅注入无状态 ID 身份结论，绝不读写任何群缓冲。"
+  },
+  "partner_ids": {
+    "description": "亲密伴侣平台 User ID 列表",
+    "type": "list",
+    "default": [],
+    "hint": "填写平台真实 User ID（例如 <PARTNER_OPENID>），精确匹配优先于昵称和备注，默认空列表。"
+  },
+  "partner_label": {
+    "description": "伴侣身份展示标签",
+    "type": "string",
+    "default": "亲密伴侣",
+    "hint": "用于 <system_reminder> 身份结论中的关系称谓标签，不可为空。"
+  },
+  "partner_hint": {
+    "description": "伴侣发言时的行为提示文案",
+    "type": "text",
+    "default": "当前发言者是你的亲密伴侣（并非普通群友）。即使在公开群聊中也要立刻认出对方，语气自然熟稔、适当偏袒护短。",
+    "hint": "命中 partner_ids 时附带的行为引导语，不可为空。"
+  },
+  "member_hint": {
+    "description": "普通群友发言时的行为提示文案",
+    "type": "text",
+    "default": "当前发言者是普通群友，请保持公开群聊应有的分寸与距离，勿当作亲密伴侣对待。",
+    "hint": "未命中 partner_ids（含普通群友及无自定义 note 的群友）时附带的行为引导语，不可为空。"
+  },
+  "user_profiles_json": {
+    "description": "已备注群友的外号与关系说明（JSON 对象）",
+    "type": "text",
+    "default": "{}",
+    "hint": "JSON 对象格式，键为平台 User ID，值为含 alias/note 的对象。示例：{\"<KNOWN_USER_1_OPENID>\": {\"alias\": \"<KNOWN_USER_1_ALIAS>\", \"note\": \"群内熟人\"}, \"<KNOWN_USER_2_OPENID>\": {\"alias\": \"<KNOWN_USER_2_ALIAS>\", \"note\": \"群内协作机器人\"}}"
+  },
+  "group_whitelist": {
+    "description": "群聊白名单（留空表示全部群生效）",
+    "type": "list",
+    "default": [],
+    "hint": "支持填写裸群号 <GROUP_ID> 或带平台前缀 <PLATFORM_ID>:<GROUP_ID>；留空表示不限群。"
+  },
+  "group_blacklist": {
+    "description": "群聊黑名单（优先级高于白名单）",
+    "type": "list",
+    "default": [],
+    "hint": "支持填写裸群号 <GROUP_ID> 或带平台前缀 <PLATFORM_ID>:<GROUP_ID>；命中黑名单的群始终跳过。"
+  }
+}
