@@ -24,6 +24,7 @@ MAIN_FILE: Final[Path] = REPO_ROOT / "main.py"
 METADATA_FILE: Final[Path] = REPO_ROOT / "metadata.yaml"
 CONF_SCHEMA_FILE: Final[Path] = REPO_ROOT / "_conf_schema.json"
 PYPROJECT_FILE: Final[Path] = REPO_ROOT / "pyproject.toml"
+PLUGIN_CONFIG_EXAMPLE_FILE: Final[Path] = REPO_ROOT / "templates" / "plugin_config.example.json"
 
 STDLIB_MODULES: Final[frozenset[str]] = frozenset(sys.stdlib_module_names)
 
@@ -73,6 +74,7 @@ CORE_ALLOWED_INTERNAL_IMPORTS: Final[dict[str, frozenset[str]]] = {
             "core.config",
             "core.identity",
             "core.buffer",
+            "core.followup",
             "core.formatter",
             "core.prompt_builder",
         }
@@ -82,6 +84,7 @@ CORE_ALLOWED_INTERNAL_IMPORTS: Final[dict[str, frozenset[str]]] = {
     "core.config": frozenset({"core.models"}),
     "core.identity": frozenset({"core.models", "core.ports"}),
     "core.buffer": frozenset({"core.models", "core.ports"}),
+    "core.followup": frozenset({"core.models", "core.ports"}),
     "core.formatter": frozenset({"core.models", "core.ports"}),
     "core.prompt_builder": frozenset({"core.models", "core.ports"}),
 }
@@ -136,6 +139,16 @@ EXPECTED_CONF_SCHEMA_SPEC: Final[dict[str, tuple[str, object]]] = {
     "user_profiles_json": ("text", "{}"),
     "group_whitelist": ("list", []),
     "group_blacklist": ("list", []),
+    "followup_enable": ("bool", False),
+    "followup_scope": ("string", "partner_only"),
+    "followup_window_seconds": ("int", 60),
+    "followup_max_turns": ("int", 5),
+    "followup_exclude_prefixes": ("list", []),
+    "followup_intent_gate_enable": ("bool", False),
+    "followup_intent_provider_id": ("string", ""),
+    "followup_intent_context_messages": ("int", 5),
+    "followup_intent_timeout_seconds": ("float", 3.0),
+    "followup_intent_fallback_allow": ("bool", False),
 }
 
 
@@ -430,6 +443,7 @@ def _iter_repo_files_to_sanitize(repo_root: Path = REPO_ROOT) -> list[Path]:
         (repo_root / "docs", "*.md"),
         (repo_root / "tasks", "*.md"),
         (repo_root / "templates", "*.md"),
+        (repo_root / "templates", "*.json"),
     )
     for directory, glob_pattern in scan_dirs:
         if not directory.is_dir():
@@ -499,6 +513,9 @@ def test_repository_files_pass_sanitization_scan() -> None:
     """All repository source, config, doc, task, and template files must pass RL-10 scan."""
     files = _iter_repo_files_to_sanitize()
     assert files, "Sanitization scan discovered no files"
+    assert PLUGIN_CONFIG_EXAMPLE_FILE in files, (
+        "Sanitization scan must include templates/plugin_config.example.json"
+    )
 
     all_violations: list[str] = []
     for path in files:
@@ -531,7 +548,7 @@ def test_metadata_yaml_contract_and_sanitization() -> None:
     loaded: object = yaml.safe_load(raw)
     data = _as_str_object_dict(loaded, "metadata.yaml top-level")
     assert data.get("name") == "astrbot_plugin_group_awareness"
-    assert data.get("version") == "v0.1.0"
+    assert data.get("version") == "v0.2.0"
     assert data.get("author") == "local"
     assert data.get("repo") == ""
 
@@ -543,8 +560,8 @@ def test_metadata_yaml_contract_and_sanitization() -> None:
     )
 
 
-def test_conf_schema_17_frozen_keys_and_sanitized_defaults() -> None:
-    """``_conf_schema.json`` must define the exact 17 frozen keys with sanitized defaults."""
+def test_conf_schema_27_frozen_keys_and_sanitized_defaults() -> None:
+    """``_conf_schema.json`` must define the exact 27 frozen keys with sanitized defaults."""
     assert CONF_SCHEMA_FILE.is_file(), "_conf_schema.json is missing"
     raw = CONF_SCHEMA_FILE.read_text(encoding="utf-8")
     loaded: object = json.loads(raw)
@@ -556,7 +573,7 @@ def test_conf_schema_17_frozen_keys_and_sanitized_defaults() -> None:
         f"Schema keys mismatch: missing={sorted(expected_keys - actual_keys)}, "
         f"extra={sorted(actual_keys - expected_keys)}"
     )
-    assert len(schema) == 17
+    assert len(schema) == 27
 
     typed_entries: dict[str, dict[str, object]] = {}
     for key, (expected_type, expected_default) in EXPECTED_CONF_SCHEMA_SPEC.items():
@@ -591,12 +608,41 @@ def test_conf_schema_17_frozen_keys_and_sanitized_defaults() -> None:
     assert typed_entries["group_whitelist"]["default"] == []
     assert typed_entries["group_blacklist"]["default"] == []
 
+    assert typed_entries["followup_enable"]["default"] is False
+    assert typed_entries["followup_scope"]["default"] == "partner_only"
+    assert typed_entries["followup_scope"].get("options") == ["partner_only", "all"]
+    assert typed_entries["followup_intent_gate_enable"]["default"] is False
+    assert typed_entries["followup_intent_provider_id"]["default"] == ""
+    assert typed_entries["followup_intent_provider_id"].get("_special") == "select_provider"
+    assert typed_entries["followup_intent_timeout_seconds"]["default"] == 3.0
+    assert typed_entries["followup_intent_fallback_allow"]["default"] is False
+
     profiles_hint = typed_entries["user_profiles_json"]["hint"]
     assert isinstance(profiles_hint, str) and "<KNOWN_USER_1_OPENID>" in profiles_hint
+    intent_provider_hint = typed_entries["followup_intent_provider_id"]["hint"]
+    assert (
+        isinstance(intent_provider_hint, str)
+        and "<FAST_INTENT_PROVIDER_ID>" in intent_provider_hint
+    )
+
+
+def test_example_plugin_config_matches_27_schema_keys() -> None:
+    """``templates/plugin_config.example.json`` must align with all 27 frozen schema keys."""
+    assert PLUGIN_CONFIG_EXAMPLE_FILE.is_file(), "templates/plugin_config.example.json is missing"
+    loaded: object = json.loads(PLUGIN_CONFIG_EXAMPLE_FILE.read_text(encoding="utf-8"))
+    example = _as_str_object_dict(loaded, "templates/plugin_config.example.json top-level")
+
+    expected_keys = set(EXPECTED_CONF_SCHEMA_SPEC.keys())
+    actual_keys = set(example.keys())
+    assert actual_keys == expected_keys, (
+        f"Example config keys mismatch: missing={sorted(expected_keys - actual_keys)}, "
+        f"extra={sorted(actual_keys - expected_keys)}"
+    )
+    assert len(example) == 27
 
 
 def test_pyproject_runtime_zero_third_party_dependencies() -> None:
-    """``pyproject.toml`` must enforce Python >=3.11 and zero third-party runtime dependencies."""
+    """``pyproject.toml`` must enforce version 0.2.0, Python >=3.11, and zero runtime deps."""
     assert PYPROJECT_FILE.is_file(), "pyproject.toml is missing"
     data = _as_str_object_dict(
         tomllib.loads(PYPROJECT_FILE.read_text(encoding="utf-8")),
@@ -604,6 +650,7 @@ def test_pyproject_runtime_zero_third_party_dependencies() -> None:
     )
 
     project = _as_str_object_dict(data.get("project"), "pyproject.toml [project]")
+    assert project.get("version") == "0.2.0"
     assert project.get("dependencies") == [], "Runtime dependencies must be empty []"
 
     requires_python = project.get("requires-python")
@@ -648,6 +695,14 @@ def test_guard_rejects_layering_and_third_party_violations_in_core() -> None:
         ("core.formatter", "from core.identity import IdentityResolver\n", "RL-04"),
         ("core.formatter", "from .identity import IdentityResolver\n", "RL-04"),
         ("core.prompt_builder", "from core.buffer import GroupRingBuffer\n", "RL-04"),
+        ("core.followup", "from core.buffer import GroupRingBuffer\n", "RL-04"),
+        ("core.followup", "from core.config import parse_plugin_settings\n", "RL-04"),
+        ("core.followup", "from core.identity import IdentityResolver\n", "RL-04"),
+        ("core.followup", "from core.formatter import MessageFormatter\n", "RL-04"),
+        ("core.followup", "from core.prompt_builder import PromptBuilder\n", "RL-04"),
+        ("core.followup", "import astrbot\n", "RL-01"),
+        ("core.followup", "import main\n", "RL-04"),
+        ("core.followup", "import httpx\n", "RL-06"),
         ("core.buffer", "import main\n", "RL-04"),
         ("core.identity", "import yaml\n", "third-party"),
     )
@@ -665,6 +720,12 @@ def test_guard_rejects_layering_and_third_party_violations_in_core() -> None:
             "from .models import SenderIdentity\nfrom .ports import IdentityLookupPort\n",
         ),
         ("core.buffer", "from collections import deque\nfrom core.models import GroupRecord\n"),
+        (
+            "core.followup",
+            "from collections import OrderedDict\n"
+            "from core.models import FollowupDecision\n"
+            "from core.ports import FollowupTrackerPort\n",
+        ),
         ("core.formatter", "from core.ports import IdentityLookupPort\n"),
         ("core.prompt_builder", "from core.models import PromptBlocks\n"),
     )

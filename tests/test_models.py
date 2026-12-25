@@ -12,7 +12,12 @@ from core.models import (
     CONTRACT_VERSION,
     DEFAULT_MEMBER_HINT,
     DEFAULT_PARTNER_HINT,
+    FollowupCandidateInput,
+    FollowupDecision,
+    FollowupScopeType,
+    FollowupState,
     GroupRecord,
+    IntentGateDecision,
     NormalizedMessage,
     PluginSettings,
     PromptBlocks,
@@ -20,17 +25,17 @@ from core.models import (
     UserProfile,
     make_group_key,
 )
-from core.ports import GroupBufferPort, IdentityLookupPort, TextPartLike
+from core.ports import FollowupTrackerPort, GroupBufferPort, IdentityLookupPort, TextPartLike
 
 
-def test_contract_version_is_v1_1() -> None:
-    """Contract version must be frozen at ``1.1``."""
-    assert CONTRACT_VERSION == "1.1"
+def test_contract_version_is_v1_2() -> None:
+    """Contract version must be frozen at ``1.2``."""
+    assert CONTRACT_VERSION == "1.2"
     assert isinstance(CONTRACT_VERSION, str)
 
 
-def test_all_six_core_dtos_use_slots_and_are_frozen() -> None:
-    """All 6 DTOs must enforce ``slots=True`` (no ``__dict__``) and ``frozen=True``."""
+def test_all_ten_core_dtos_use_slots_and_are_frozen() -> None:
+    """All 10 DTOs must enforce ``slots=True`` (no ``__dict__``) and ``frozen=True``."""
     profile = UserProfile(alias="<KNOWN_USER_1_ALIAS>", note="<KNOWN_USER_1_NOTE>")
     identity = SenderIdentity(
         user_id="test_partner_uid_1",
@@ -50,9 +55,31 @@ def test_all_six_core_dtos_use_slots_and_are_frozen() -> None:
     settings = PluginSettings(
         partner_ids=("test_partner_uid_1",),
         user_profiles={"test_known_uid_1": profile},
+        followup_exclude_prefixes=("Bot:",),
     )
     normalized = NormalizedMessage(text="hello")
     blocks = PromptBlocks(identity_block="<system_reminder>id</system_reminder>")
+    followup_state = FollowupState(last_bot_reply_ts=120.5, consecutive_turns=1)
+    followup_candidate = FollowupCandidateInput(
+        group_key="qq_official:<GROUP_ID_A>",
+        sender_id="test_partner_uid_1",
+        sender_role="partner",
+        plain_text="再帮我查一下",
+        normalized_text="再帮我查一下",
+    )
+    followup_decision = FollowupDecision(
+        allowed=True,
+        reason="passed",
+        needs_intent_gate=True,
+        remaining_seconds=45.0,
+        consecutive_turns=1,
+    )
+    intent_decision = IntentGateDecision(
+        allowed=True,
+        reason="intent_yes",
+        raw_answer="YES",
+        used_fallback=False,
+    )
 
     dto_mutations: tuple[tuple[object, str, object], ...] = (
         (profile, "alias", "mutated"),
@@ -61,11 +88,18 @@ def test_all_six_core_dtos_use_slots_and_are_frozen() -> None:
         (record, "rendered_line", "mutated"),
         (settings, "enabled", False),
         (settings, "partner_id_set", frozenset[str]()),
+        (settings, "followup_enable", True),
+        (settings, "followup_exclude_prefixes_lower", ()),
         (normalized, "text", "mutated"),
         (blocks, "identity_block", None),
+        (followup_state, "consecutive_turns", 99),
+        (followup_candidate, "plain_text", "mutated"),
+        (followup_decision, "allowed", False),
+        (intent_decision, "allowed", False),
     )
 
     for obj, attr, value in dto_mutations:
+        assert hasattr(type(obj), "__slots__"), f"{type(obj).__name__} must define __slots__"
         assert not hasattr(obj, "__dict__"), f"{type(obj).__name__} must use slots=True"
         with pytest.raises(FrozenInstanceError):
             setattr(obj, attr, value)
@@ -132,7 +166,7 @@ def test_group_record_precomputed_rendered_line_and_equality() -> None:
 
 
 def test_plugin_settings_derived_frozensets_and_sanitized_defaults() -> None:
-    """``PluginSettings`` must provide O(1) frozenset indexes and sanitized defaults."""
+    """``PluginSettings`` must provide O(1) derived indexes and sanitized v1.2 defaults."""
     defaults = PluginSettings()
     assert defaults.enabled is True
     assert defaults.buffer_max_size == 80
@@ -152,14 +186,36 @@ def test_plugin_settings_derived_frozensets_and_sanitized_defaults() -> None:
     assert len(defaults.user_profiles) == 0
     assert defaults.group_whitelist == ()
     assert defaults.group_blacklist == ()
+    assert defaults.followup_enable is False
+    assert defaults.followup_scope == "partner_only"
+    assert defaults.followup_window_seconds == 60
+    assert defaults.followup_max_turns == 5
+    assert defaults.followup_exclude_prefixes == ()
+    assert defaults.followup_intent_gate_enable is False
+    assert defaults.followup_intent_provider_id == ""
+    assert defaults.followup_intent_context_messages == 5
+    assert defaults.followup_intent_timeout_seconds == 3.0
+    assert defaults.followup_intent_fallback_allow is False
     assert defaults.partner_id_set == frozenset()
     assert defaults.group_whitelist_set == frozenset()
     assert defaults.group_blacklist_set == frozenset()
+    assert defaults.followup_exclude_prefixes_lower == ()
 
+    scope_all: FollowupScopeType = "all"
     custom = PluginSettings(
         partner_ids=("test_partner_uid_1", "test_partner_uid_2"),
         group_whitelist=("<GROUP_ID_A>", "qq_official:<GROUP_ID_B>"),
         group_blacklist=("<GROUP_ID_B>",),
+        followup_enable=True,
+        followup_scope=scope_all,
+        followup_window_seconds=90,
+        followup_max_turns=8,
+        followup_exclude_prefixes=("Bot:", "CMD_", "测试Prefix"),
+        followup_intent_gate_enable=True,
+        followup_intent_provider_id="<FAST_INTENT_PROVIDER_ID>",
+        followup_intent_context_messages=6,
+        followup_intent_timeout_seconds=4.5,
+        followup_intent_fallback_allow=True,
     )
     assert isinstance(custom.partner_id_set, frozenset)
     assert isinstance(custom.group_whitelist_set, frozenset)
@@ -167,16 +223,63 @@ def test_plugin_settings_derived_frozensets_and_sanitized_defaults() -> None:
     assert custom.partner_id_set == frozenset({"test_partner_uid_1", "test_partner_uid_2"})
     assert custom.group_whitelist_set == frozenset({"<GROUP_ID_A>", "qq_official:<GROUP_ID_B>"})
     assert custom.group_blacklist_set == frozenset({"<GROUP_ID_B>"})
+    assert custom.followup_exclude_prefixes_lower == ("bot:", "cmd_", "测试prefix")
 
     custom_repr = repr(custom)
     assert "partner_id_set" not in custom_repr
     assert "group_whitelist_set" not in custom_repr
     assert "group_blacklist_set" not in custom_repr
+    assert "followup_exclude_prefixes_lower" not in custom_repr
     assert custom == PluginSettings(
         partner_ids=("test_partner_uid_1", "test_partner_uid_2"),
         group_whitelist=("<GROUP_ID_A>", "qq_official:<GROUP_ID_B>"),
         group_blacklist=("<GROUP_ID_B>",),
+        followup_enable=True,
+        followup_scope="all",
+        followup_window_seconds=90,
+        followup_max_turns=8,
+        followup_exclude_prefixes=("Bot:", "CMD_", "测试Prefix"),
+        followup_intent_gate_enable=True,
+        followup_intent_provider_id="<FAST_INTENT_PROVIDER_ID>",
+        followup_intent_context_messages=6,
+        followup_intent_timeout_seconds=4.5,
+        followup_intent_fallback_allow=True,
     )
+
+
+def test_v1_2_followup_and_intent_gate_dto_defaults() -> None:
+    """All 4 new v1.2 DTOs must expose contract-exact field names and default values."""
+    state = FollowupState(last_bot_reply_ts=12.5)
+    assert state.last_bot_reply_ts == 12.5
+    assert state.consecutive_turns == 0
+
+    candidate = FollowupCandidateInput(
+        group_key="qq_official:<GROUP_ID_A>",
+        sender_id="test_member_uid_1",
+        sender_role="member",
+        plain_text="刚才那个方案呢",
+        normalized_text="刚才那个方案呢",
+    )
+    assert candidate.has_image is False
+    assert candidate.is_at_or_wake is False
+    assert candidate.is_command is False
+    assert candidate.mentions_other is False
+    assert candidate.mentions_all is False
+    assert candidate.reply_to_other is False
+    assert candidate.bot_self_id == ""
+
+    decision = FollowupDecision(allowed=False, reason="disabled")
+    assert decision.allowed is False
+    assert decision.reason == "disabled"
+    assert decision.needs_intent_gate is False
+    assert decision.remaining_seconds == 0.0
+    assert decision.consecutive_turns == 0
+
+    intent = IntentGateDecision(allowed=False, reason="intent_no")
+    assert intent.allowed is False
+    assert intent.reason == "intent_no"
+    assert intent.raw_answer == ""
+    assert intent.used_fallback is False
 
 
 def test_sender_identity_display_tag_all_branches() -> None:
@@ -366,6 +469,35 @@ class _StubGroupBuffer:
     def resize(self, new_max_size: int) -> None:
         _ = new_max_size
 
+    def peek_recent(self, group_key: str, limit: int = 5) -> list[GroupRecord]:
+        _ = (group_key, limit)
+        return []
+
+
+class _StubFollowupTracker:
+    def get_state(self, group_key: str, sender_id: str) -> FollowupState | None:
+        _ = (group_key, sender_id)
+        return FollowupState(last_bot_reply_ts=10.0, consecutive_turns=0)
+
+    def mark_bot_replied(
+        self,
+        group_key: str,
+        sender_id: str,
+        *,
+        is_followup: bool,
+    ) -> FollowupState:
+        _ = (group_key, sender_id)
+        return FollowupState(last_bot_reply_ts=20.0, consecutive_turns=1 if is_followup else 0)
+
+    def clear_user(self, group_key: str, sender_id: str) -> None:
+        _ = (group_key, sender_id)
+
+    def clear_group(self, group_key: str) -> None:
+        _ = group_key
+
+    def now(self) -> float:
+        return 25.0
+
 
 class _StubTextPart:
     def __init__(self, text: str) -> None:
@@ -391,7 +523,18 @@ def _use_buffer_port(port: GroupBufferPort) -> list[GroupRecord]:
     port.append_bot_reply("qq_official:<GROUP_ID_A>", "umo_1", "助手", "<MEMBER_NICKNAME>", "ok")
     port.reset_cursor("qq_official:<GROUP_ID_A>", "umo_1")
     port.resize(100)
+    _ = port.peek_recent("qq_official:<GROUP_ID_A>", limit=5)
     return port.fetch_delta("qq_official:<GROUP_ID_A>", "umo_1", exclude_seq=seq)
+
+
+def _use_followup_tracker_port(port: FollowupTrackerPort) -> FollowupState | None:
+    _ = port.now()
+    state = port.mark_bot_replied(
+        "qq_official:<GROUP_ID_A>", "test_partner_uid_1", is_followup=True
+    )
+    port.clear_user("qq_official:<GROUP_ID_A>", "test_partner_uid_1")
+    port.clear_group("qq_official:<GROUP_ID_A>")
+    return port.get_state("qq_official:<GROUP_ID_A>", "test_partner_uid_1") or state
 
 
 def _use_text_part_like(part: TextPartLike) -> str:
@@ -402,16 +545,22 @@ def test_ports_static_compatibility_and_not_runtime_checkable() -> None:
     """All ports must satisfy static typing and must NOT use ``@runtime_checkable``."""
     lookup = _StubIdentityLookup()
     buffer = _StubGroupBuffer()
+    tracker = _StubFollowupTracker()
     part = _StubTextPart("hello")
 
     assert _use_identity_port(lookup) == "<MEMBER_NICKNAME>"
     assert _use_buffer_port(buffer) == []
+    assert _use_followup_tracker_port(tracker) == FollowupState(
+        last_bot_reply_ts=10.0,
+        consecutive_turns=0,
+    )
     assert _use_text_part_like(part) == "hello"
 
     for protocol_cls, sample in (
         (TextPartLike, part),
         (IdentityLookupPort, lookup),
         (GroupBufferPort, buffer),
+        (FollowupTrackerPort, tracker),
     ):
         with pytest.raises(TypeError):
             isinstance(sample, cast(Any, protocol_cls))

@@ -1,10 +1,11 @@
 # 04 提示词渲染、消息清洗与交互规范
 
 > **文档归属**：权威设计事实源（SSOT）  
-> **契约版本**：`v1.1`（向后兼容 `v1.0`，全部渲染输出与 `<system_reminder>` 文案 100% 保持不变）  
-> **适用模块**：`core/formatter.py`、`core/prompt_builder.py`（及 `main.py` 注入适配）
+> **插件版本**：`v0.2.0`  
+> **契约版本**：`v1.2`（向后兼容 `v1.1` / `v1.0`，全部既有渲染输出与 `<system_reminder>` 文案 100% 保持不变）  
+> **适用模块**：`core/formatter.py`、`core/prompt_builder.py`、`core/followup.py`（及 `main.py` 注入与门禁适配）
 
-本文精确规范消息组件归一化、身份增强、指令与空白过滤、长度截断算法、`<system_reminder>` 身份与全群背景注入模板（全量脱敏），以及 AstrBot 内置 `group_icl_enable` 冲突块的精准剥离规则。
+本文精确规范消息组件归一化、身份增强、指令与空白过滤、长度截断算法、`<system_reminder>` 身份与全群背景注入模板（全量脱敏）、AstrBot 内置 `group_icl_enable` 冲突块的精准剥离规则，以及 `v1.2` 新增的轻量小模型意图门禁提示词与输出容错解析规范。
 
 ---
 
@@ -195,3 +196,61 @@
 4. **开关关闭时零修改**：当 `settings.strip_builtin_group_context is False` 时，`find_builtin_group_context_indices` 必不执行剥离（`PromptBlocks.strip_builtin_indices == ()`），所有既有 `extra_user_content_parts` 保持原样。
 5. **非群聊场景零剥离**：`is_group=False` 时 `strip_builtin_indices` 恒为空元组 `()`。
 6. **宿主侧安全移除顺序**：`main.py` 按 `PromptBlocks.strip_builtin_indices` 构造过滤后的新列表（或倒序删除），避免正序删除导致的索引偏移错误，随后再依次追加 `PromptBlocks.injection_texts` 对应的 `TextPart(text=...)`。
+
+---
+
+## 7. 轻量小模型意图门禁提示词与输出解析规范（`core/followup.py`，`v1.2` 新增）
+
+当 `followup_enable=True`、`followup_intent_gate_enable=True` 且功能 2 硬规则漏斗全部通过（`FollowupDecision(allowed=True, needs_intent_gate=True)`）时，插件通过 `build_intent_gate_prompt(...)` 构造极简二分类提示词交由轻量模型提供商（`<FAST_INTENT_PROVIDER_ID>`）无状态判定（`persist=False`），再由 `parse_intent_gate_answer(...)` 严格解析结果。
+
+### 7.1 提示词构造不变量与防重复规则
+1. **约 200 Token 极简预算**：提示词保持高度精炼，仅包含判定指令、近期群聊摘要、当前发言及严格 `YES`/`NO` 输出约束，避免冗余寒暄或长篇示例拉高小模型首字延迟。
+2. **零重拼复用 `GroupRecord.rendered_line`**：近期群聊记录直接消费 `buffer.peek_recent(group_key, limit=settings.followup_intent_context_messages)` 返回记录的 `record.rendered_line`（单行预渲染文本），禁止在门禁侧二次重新拼装格式。
+3. **防当前消息重复（`exclude_seq`）**：由于 Hook 1 已先将当前群消息写入 `GroupRingBuffer` 并获得 `seq`，调用 `build_intent_gate_prompt(..., exclude_seq=record_seq)` 时**必须跳过 `r.seq == exclude_seq` 的记录**，确保当前新消息仅出现在「当前待判定消息」段，不会同时在「近期群聊记录」中重复出现而干扰小模型判断。若过滤后无更早记录，近期群聊区域固定填充 `（无更早群聊记录）`。
+
+### 7.2 完整脱敏极简提示词模板
+
+以下模板严格使用 [`02_data_and_config_contracts.md`](./02_data_and_config_contracts.md) 第 6 节脱敏占位符展示：
+
+```text
+你是群聊对话意图分类器。请判断下方「当前新消息」是否是对机器人「<BOT_DISPLAY_NAME>」的继续对话或追问（包括补充说明、追问细节、直接回应机器人刚才的话），而不是在对群内其他人说话、群友间闲聊或无明确指向的感叹。
+
+[近期群聊记录]
+[21:10:04] <PARTNER_NICKNAME>(伴侣): @<BOT_DISPLAY_NAME> 帮我看下今晚天气怎么样
+[21:10:08] <BOT_DISPLAY_NAME>(你) -> <PARTNER_NICKNAME>(伴侣): 今晚多云微风，出门记得带件薄外套
+[21:10:15] <KNOWN_USER_1_NICKNAME>(<KNOWN_USER_1_ALIAS>): 哈哈我这边已经降温了
+
+[当前新消息]
+发言者：<PARTNER_NICKNAME>(伴侣)
+内容：那明天早上会下雨吗？
+
+判定规则：
+- 若「当前新消息」明显是在继续和「<BOT_DISPLAY_NAME>」对话或追问，输出 YES
+- 若是在与群内其他人聊天、转移给他人、或无法确定是在对机器人说话，输出 NO
+- 严格约束：只能输出单个英文单词 YES 或 NO，严禁输出任何解释、标点、代码块或多余内容。
+```
+
+### 7.3 输出容错解析矩阵（`parse_intent_gate_answer`）
+
+`parse_intent_gate_answer(raw_text: str | None) -> IntentGateDecision` 为 Layer 2 纯函数，按以下规范严格解析轻量小模型返回文本：
+
+1. **输入标准化**：
+   - 若 `raw_text is None`，直接返回 `IntentGateDecision(allowed=False, reason="intent_unparseable", raw_answer="", used_fallback=False)`；
+   - 令 `raw_answer = raw_text.strip()`；若 `raw_answer == ""`，返回 `IntentGateDecision(allowed=False, reason="intent_unparseable", raw_answer="", used_fallback=False)`；
+   - 对 `raw_answer` 仅去除首尾成对或单个常见引号/反引号及轻量尾部标点（如 `"`、`'`、`` ` ``、`“`、`”`、`.`、`!`、`?`、`。`、`！`、`？`、`,`、`、`、`;`、`:`）与空白后转大写得到 `normalized`；
+   - **严禁对长句做模糊子串匹配**（防止 `"No, not YES"`、`"YES，但其实是在问别人"` 等异常长句被误判放行）。
+2. **解析判定矩阵**：
+
+| 小模型原始输出示例 | 归一化结果 | `allowed` | `reason` | `used_fallback` |
+|---|---|---|---|---|
+| `"YES"` / `"yes"` / `"Yes"` / `"  yes.  "` / `"Yes!"` / `"\"YES\""` / `"'yes'"` | 严格等于 `"YES"` | `True` | `"intent_yes"` | `False` |
+| `"NO"` / `"no"` / `"No"` / `"  no.  "` / `"No!"` / `"\"NO\""` / `"'no'"` | 严格等于 `"NO"` | `False` | `"intent_no"` | `False` |
+| `None` / `""` / `"   "` | 空输出 | `False` | `"intent_unparseable"` | `False` |
+| `"不确定"` / `"可能是"` / `"maybe"` / `"YES，因为对方在追问"` / `"NO (chatting with member)"` / 乱码 | 其他非单一 `YES`/`NO` 异常文本 | `False` | `"intent_unparseable"` | `False` |
+
+3. **与 `followup_intent_fallback_allow` 的严格边界**：
+   - **不可解析输出永不走降级放行**：当小模型正常返回了响应但输出命中 `intent_unparseable` 时，一律安全拒绝（`allowed=False`），**严禁**套用 `followup_intent_fallback_allow` 放行，避免小模型幻觉或格式漂移引发机器人频繁群内乱插话。
+   - **仅基础设施异常才触发 `followup_intent_fallback_allow`**：仅在 Layer 4（`main.py`）遇到以下三类异常时，才依据 `settings.followup_intent_fallback_allow` 决定是否降级放行（并标记 `used_fallback=True`）：
+     1. **Provider 缺失**：`followup_intent_provider_id` 为空或 `self.context.get_provider_by_id(...)` 返回 `None`；
+     2. **推理超时**：`asyncio.wait_for(..., timeout=settings.followup_intent_timeout_seconds)` 抛出 `asyncio.TimeoutError`；
+     3. **调用异常**：`provider.text_chat(...)` 抛出任意运行时异常。
