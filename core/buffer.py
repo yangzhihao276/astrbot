@@ -277,5 +277,27 @@ class GroupRingBuffer:
         for key in self._buffers:
             self._buffers[key] = deque(self._buffers[key], maxlen=clamped)
 
+    def peek_recent(self, group_key: str, limit: int = 5) -> list[GroupRecord]:
+        """Return up to ``limit`` recent records in ascending ``seq`` order without side effects.
+
+        Purely read-only: never allocates a bucket for an unknown ``group_key``, never
+        mutates ``_buffers`` LRU ordering, and never reads or modifies ``_cursors`` or
+        ``_seq_counters``.
+        """
+        if limit <= 0 or not group_key or group_key.isspace():
+            return []
+        dq = self._buffers.get(group_key)
+        if not dq:
+            return []
+        if limit >= len(dq):
+            return list(dq)
+        collected: list[GroupRecord] = []
+        for record in reversed(dq):
+            collected.append(record)
+            if len(collected) >= limit:
+                break
+        collected.reverse()
+        return collected
+
 
 __all__ = ("GroupRingBuffer",)

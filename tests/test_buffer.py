@@ -585,3 +585,145 @@ def test_clock_determinism_and_one_second_default_cache(
         assert hhmmss_re.match(rec.timestamp)
     assert default_records[0].timestamp == default_records[1].timestamp
     assert default_records[2].timestamp != default_records[1].timestamp
+
+
+def test_peek_recent_empty_unknown_blank_and_non_positive_limit() -> None:
+    buf = GroupRingBuffer(clock=_fixed_clock("22:00:00"))
+
+    # Unknown group, blank group_key, and limit <= 0 must return [] without creating buckets
+    assert buf.peek_recent(GROUP_A) == []
+    assert buf.peek_recent(GROUP_A, limit=0) == []
+    assert buf.peek_recent(GROUP_A, limit=-5) == []
+    assert buf.peek_recent("", limit=5) == []
+    assert buf.peek_recent("   ", limit=5) == []
+    assert buf._buffers == {}  # pyright: ignore[reportPrivateUsage]
+    assert buf._cursors == {}  # pyright: ignore[reportPrivateUsage]
+    assert buf._seq_counters == {}  # pyright: ignore[reportPrivateUsage]
+
+    # Existing group with empty deque bucket (allocated by fetch_delta with exclude_seq)
+    assert buf.fetch_delta(GROUP_B, "umo_b", exclude_seq=1) == []
+    cursors_before = {g: list(c.items()) for g, c in buf._cursors.items()}  # pyright: ignore[reportPrivateUsage]
+    assert buf.peek_recent(GROUP_B, limit=5) == []
+    assert {g: list(c.items()) for g, c in buf._cursors.items()} == cursors_before  # pyright: ignore[reportPrivateUsage]
+
+
+def test_peek_recent_slicing_order_mixed_records_and_isolation() -> None:
+    buf = GroupRingBuffer(max_size=20, clock=_fixed_clock("22:10:00"))
+
+    buf.append_user_message(
+        GROUP_A, "test_partner_uid_1", "<PARTNER_NICKNAME>(伴侣)", "u1", "umo_a", "22:10:01"
+    )
+    buf.append_bot_reply(
+        GROUP_A, "umo_a", "<BOT_DISPLAY_NAME>", "<PARTNER_NICKNAME>(伴侣)", "b2", "22:10:02"
+    )
+    buf.append_user_message(
+        GROUP_A, "test_member_uid_1", "<MEMBER_NICKNAME>", "u3", "umo_b", "22:10:03"
+    )
+    buf.append_user_message(
+        GROUP_B, "test_member_uid_2", "<KNOWN_USER_1_NICKNAME>", "other group", "umo_other"
+    )
+    buf.append_user_message(
+        GROUP_A_OTHER_PLATFORM,
+        "test_member_uid_2",
+        "<KNOWN_USER_1_NICKNAME>",
+        "other platform",
+        "umo_other_plat",
+    )
+    buf.append_user_message(
+        GROUP_A, "test_partner_uid_1", "<PARTNER_NICKNAME>(伴侣)", "u4", "umo_a", "22:10:04"
+    )
+    buf.append_bot_reply(
+        GROUP_A, "umo_b", "<BOT_DISPLAY_NAME>", "<MEMBER_NICKNAME>", "b5", "22:10:05"
+    )
+    buf.append_user_message(
+        GROUP_A, "test_member_uid_1", "<MEMBER_NICKNAME>", "u6", "umo_b", "22:10:06"
+    )
+
+    # Non-positive limit on populated group
+    assert buf.peek_recent(GROUP_A, limit=0) == []
+    assert buf.peek_recent(GROUP_A, limit=-1) == []
+
+    # limit < len (default limit=5 and explicit limit=3)
+    top3 = buf.peek_recent(GROUP_A, limit=3)
+    assert [r.seq for r in top3] == [4, 5, 6]
+    assert [r.content for r in top3] == ["u4", "b5", "u6"]
+    assert [r.is_bot for r in top3] == [False, True, False]
+
+    default5 = buf.peek_recent(GROUP_A)
+    assert [r.seq for r in default5] == [2, 3, 4, 5, 6]
+
+    # limit == len and limit > len
+    exact6 = buf.peek_recent(GROUP_A, limit=6)
+    over10 = buf.peek_recent(GROUP_A, limit=10)
+    assert [r.seq for r in exact6] == [1, 2, 3, 4, 5, 6]
+    assert [r.seq for r in over10] == [1, 2, 3, 4, 5, 6]
+
+    # Multi-group / multi-platform isolation
+    assert [r.content for r in buf.peek_recent(GROUP_B, limit=5)] == ["other group"]
+    assert [r.content for r in buf.peek_recent(GROUP_A_OTHER_PLATFORM, limit=5)] == [
+        "other platform"
+    ]
+
+    # Shallow copy isolation: mutating returned list must not affect internal deque
+    top3.clear()
+    over10.pop()
+    assert [r.seq for r in buf.peek_recent(GROUP_A, limit=6)] == [1, 2, 3, 4, 5, 6]
+
+
+def test_peek_recent_zero_side_effects_on_cursors_lru_and_seq_and_ok_scan() -> None:
+    buf = GroupRingBuffer(max_size=50, max_groups=2, clock=_fixed_clock("22:30:00"))
+
+    for i in range(1, 11):
+        buf.append_user_message(GROUP_A, "test_member_uid_1", "<MEMBER_NICKNAME>", f"a{i}", "umo_a")
+    # Establish a partial cursor for umo_read at seq=4 while umo_unread has no cursor
+    assert [r.seq for r in buf.fetch_delta(GROUP_A, "umo_read", initial_inject=4)] == [
+        7,
+        8,
+        9,
+        10,
+    ]
+    # Add 3 more messages in GROUP_A (seqs 11..13)
+    for i in range(11, 14):
+        buf.append_user_message(
+            GROUP_A, "test_partner_uid_1", "<PARTNER_NICKNAME>(伴侣)", f"a{i}", "umo_partner"
+        )
+    # Add GROUP_B so LRU order in _buffers is strictly [GROUP_A, GROUP_B]
+    buf.append_user_message(GROUP_B, "test_member_uid_2", "<KNOWN_USER_1_NICKNAME>", "b1", "umo_b")
+
+    # Install counting deque on GROUP_A to prove O(limit) reverse early-stop
+    spy = _CountingDeque(buf._buffers[GROUP_A], maxlen=buf.max_size)  # pyright: ignore[reportPrivateUsage]
+    buf._buffers[GROUP_A] = spy  # pyright: ignore[reportPrivateUsage]
+
+    buffer_keys_before = list(buf._buffers.keys())  # pyright: ignore[reportPrivateUsage]
+    cursors_before = {g: list(c.items()) for g, c in buf._cursors.items()}  # pyright: ignore[reportPrivateUsage]
+    seqs_before = dict(buf._seq_counters)  # pyright: ignore[reportPrivateUsage]
+
+    # Repeated peek_recent calls on existing and non-existent groups
+    for _ in range(3):
+        peeked = buf.peek_recent(GROUP_A, limit=4)
+        assert [r.seq for r in peeked] == [10, 11, 12, 13]
+        assert buf.peek_recent(GROUP_C, limit=5) == []
+
+    # O(limit) early stop: 3 calls * 4 items = 12 yielded items out of 3 * 13 = 39
+    assert spy.reverse_calls == 3
+    assert spy.yielded_items == 12
+
+    # Zero side effects on _buffers keys/LRU order, _cursors, and _seq_counters
+    assert list(buf._buffers.keys()) == buffer_keys_before  # pyright: ignore[reportPrivateUsage]
+    assert {g: list(c.items()) for g, c in buf._cursors.items()} == cursors_before  # pyright: ignore[reportPrivateUsage]
+    assert dict(buf._seq_counters) == seqs_before  # pyright: ignore[reportPrivateUsage]
+
+    # Both partially-read and brand-new users still receive exact unread records on fetch_delta
+    assert [r.seq for r in buf.fetch_delta(GROUP_A, "umo_read")] == [11, 12, 13]
+    assert [r.seq for r in buf.fetch_delta(GROUP_A, "umo_unread", initial_inject=15)] == list(
+        range(1, 14)
+    )
+
+    # Prove peek_recent never calls move_to_end on _buffers:
+    # Make LRU order [GROUP_A, GROUP_B] by touching GROUP_B, peek GROUP_A, then insert GROUP_C.
+    assert [r.seq for r in buf.fetch_delta(GROUP_B, "umo_b")] == [1]
+    assert list(buf._buffers.keys()) == [GROUP_A, GROUP_B]  # pyright: ignore[reportPrivateUsage]
+    assert len(buf.peek_recent(GROUP_A, limit=3)) == 3
+    assert list(buf._buffers.keys()) == [GROUP_A, GROUP_B]  # pyright: ignore[reportPrivateUsage]
+    buf.append_user_message(GROUP_C, "test_member_uid_1", "<MEMBER_NICKNAME>", "c1", "umo_c")
+    assert list(buf._buffers.keys()) == [GROUP_B, GROUP_C]  # pyright: ignore[reportPrivateUsage]

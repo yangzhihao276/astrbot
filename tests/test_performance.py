@@ -1,4 +1,4 @@
-"""Offline microbenchmarks and memory/anti-leak guards for v1.1 hot paths (Wave 4).
+"""Offline microbenchmarks and memory/anti-leak guards for v1.1/v1.2 hot paths (Wave 4 & Wave 5).
 
 Each benchmark group first asserts 100% functional equivalence against a naive
 baseline implementation, then measures single-operation latency (µs/op) and
@@ -25,13 +25,29 @@ from typing import Any, Protocol, TypeVar, cast
 import pytest
 
 from core.buffer import GroupRingBuffer
-from core.config import ConfigSnapshotCache, is_group_enabled, parse_plugin_settings
+from core.config import (
+    FROZEN_CONFIG_KEYS,
+    ConfigSnapshotCache,
+    is_group_enabled,
+    parse_plugin_settings,
+)
+from core.followup import (
+    DEFAULT_MAX_TRACKED_GROUPS,
+    DEFAULT_MAX_TRACKED_USERS_PER_GROUP,
+    DEFAULT_STALE_TTL_SECONDS,
+    FollowupTracker,
+)
 from core.formatter import MessageFormatter
 from core.identity import IdentityResolver
 from core.models import (
     DEFAULT_MEMBER_HINT,
     DEFAULT_PARTNER_HINT,
+    FollowupCandidateInput,
+    FollowupDecision,
+    FollowupScopeType,
+    FollowupState,
     GroupRecord,
+    IntentGateDecision,
     NormalizedMessage,
     PluginSettings,
     PromptBlocks,
@@ -85,8 +101,15 @@ def _get_buffer_seq_counters(buf: GroupRingBuffer) -> dict[str, int]:
     return cast(dict[str, int], _read_slot(buf, "_seq_counters"))
 
 
+def _get_tracker_groups(
+    tracker: FollowupTracker,
+) -> OrderedDict[str, OrderedDict[str, FollowupState]]:
+    """White-box accessor for ``FollowupTracker._groups``."""
+    return cast(OrderedDict[str, OrderedDict[str, FollowupState]], _read_slot(tracker, "_groups"))
+
+
 def _build_30_profile_raw_config() -> dict[str, Any]:
-    """Construct a realistic host config dict containing 30 user profile entries."""
+    """Construct a realistic 27-key host config dict containing 30 user profile entries."""
     profiles: dict[str, dict[str, str]] = {
         f"test_known_uid_{idx:02d}": {
             "alias": f"<KNOWN_ALIAS_{idx:02d}>",
@@ -112,6 +135,16 @@ def _build_30_profile_raw_config() -> dict[str, Any]:
         "user_profiles_json": json.dumps(profiles, ensure_ascii=False),
         "group_whitelist": [],
         "group_blacklist": [],
+        "followup_enable": False,
+        "followup_scope": "partner_only",
+        "followup_window_seconds": 60,
+        "followup_max_turns": 5,
+        "followup_exclude_prefixes": ["#", "!"],
+        "followup_intent_gate_enable": False,
+        "followup_intent_provider_id": "<FAST_INTENT_PROVIDER_ID>",
+        "followup_intent_context_messages": 5,
+        "followup_intent_timeout_seconds": 3.0,
+        "followup_intent_fallback_allow": False,
     }
 
 
@@ -490,8 +523,10 @@ def main_plugin_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[_PluginFact
 
 
 def test_perf_1_config_snapshot_cache_vs_naive_full_parse() -> None:
-    """30-profile config: cached hit must match full parse 100% and achieve >= 10x speedup."""
+    """27-key 30-profile config: cached hit must match full parse 100% and achieve >= 10x."""
     raw = _build_30_profile_raw_config()
+    assert len(raw) == 27
+    assert set(raw.keys()) == set(FROZEN_CONFIG_KEYS)
     cache = ConfigSnapshotCache()
 
     # Functional equivalence check (initial miss -> hit -> exact value parity)
@@ -525,14 +560,14 @@ def test_perf_1_config_snapshot_cache_vs_naive_full_parse() -> None:
     opt_us = ((time.perf_counter() - t1) / iterations) * 1_000_000.0
 
     speedup = _report_benchmark(
-        "1. ConfigSnapshotCache hit vs naive parse_plugin_settings (30 profiles)",
+        "1. ConfigSnapshotCache hit vs naive parse_plugin_settings (27 keys, 30 profiles)",
         iterations=iterations,
         naive_us=naive_us,
         opt_us=opt_us,
     )
     assert speedup >= 10.0, f"Expected >= 10x speedup, got {speedup:.2f}x"
 
-    # Verify in-place list mutation immediately invalidates cache and re-parses
+    # Verify in-place list mutation on partner_ids immediately invalidates cache and re-parses
     partner_ids = cast(list[str], raw["partner_ids"])
     partner_ids.append("test_partner_uid_2")
     refreshed, mutated_changed = cache.get_or_parse(raw)
@@ -542,6 +577,18 @@ def test_perf_1_config_snapshot_cache_vs_naive_full_parse() -> None:
     refreshed_again, second_changed = cache.get_or_parse(raw)
     assert second_changed is False
     assert refreshed_again is refreshed
+
+    # Verify in-place list mutation on followup_exclude_prefixes immediately invalidates cache
+    exclude_prefixes = cast(list[str], raw["followup_exclude_prefixes"])
+    exclude_prefixes.append("SKIP:")
+    refreshed_prefix, prefix_changed = cache.get_or_parse(raw)
+    assert prefix_changed is True
+    assert refreshed_prefix == parse_plugin_settings(raw)
+    assert "SKIP:" in refreshed_prefix.followup_exclude_prefixes
+    assert "skip:" in refreshed_prefix.followup_exclude_prefixes_lower
+    refreshed_prefix_again, third_changed = cache.get_or_parse(raw)
+    assert third_changed is False
+    assert refreshed_prefix_again is refreshed_prefix
 
 
 # ==============================================================================
@@ -1124,14 +1171,30 @@ class _UnslottedPluginSettings:
     user_profiles: dict[str, UserProfile] = field(default_factory=_empty_profile_dict)
     group_whitelist: tuple[str, ...] = ()
     group_blacklist: tuple[str, ...] = ()
+    followup_enable: bool = False
+    followup_scope: FollowupScopeType = "partner_only"
+    followup_window_seconds: int = 60
+    followup_max_turns: int = 5
+    followup_exclude_prefixes: tuple[str, ...] = ()
+    followup_intent_gate_enable: bool = False
+    followup_intent_provider_id: str = ""
+    followup_intent_context_messages: int = 5
+    followup_intent_timeout_seconds: float = 3.0
+    followup_intent_fallback_allow: bool = False
     partner_id_set: frozenset[str] = field(init=False, repr=False, compare=False)
     group_whitelist_set: frozenset[str] = field(init=False, repr=False, compare=False)
     group_blacklist_set: frozenset[str] = field(init=False, repr=False, compare=False)
+    followup_exclude_prefixes_lower: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "partner_id_set", frozenset(self.partner_ids))
         object.__setattr__(self, "group_whitelist_set", frozenset(self.group_whitelist))
         object.__setattr__(self, "group_blacklist_set", frozenset(self.group_blacklist))
+        object.__setattr__(
+            self,
+            "followup_exclude_prefixes_lower",
+            tuple(prefix.lower() for prefix in self.followup_exclude_prefixes),
+        )
 
 
 @dataclass(frozen=True)
@@ -1150,6 +1213,53 @@ class _UnslottedPromptBlocks:
     strip_builtin_indices: tuple[int, ...] = ()
 
 
+@dataclass(frozen=True)
+class _UnslottedFollowupState:
+    last_bot_reply_ts: float
+    consecutive_turns: int = 0
+
+
+@dataclass(frozen=True)
+class _UnslottedFollowupCandidateInput:
+    group_key: str
+    sender_id: str
+    sender_role: RoleType
+    plain_text: str
+    normalized_text: str
+    has_image: bool = False
+    is_at_or_wake: bool = False
+    is_command: bool = False
+    mentions_other: bool = False
+    mentions_all: bool = False
+    reply_to_other: bool = False
+    bot_self_id: str = ""
+
+
+@dataclass(frozen=True)
+class _UnslottedFollowupDecision:
+    allowed: bool
+    reason: str
+    needs_intent_gate: bool = False
+    remaining_seconds: float = 0.0
+    consecutive_turns: int = 0
+
+
+@dataclass(frozen=True)
+class _UnslottedIntentGateDecision:
+    allowed: bool
+    reason: str
+    raw_answer: str = ""
+    used_fallback: bool = False
+
+
+def _dataclass_field_names(cls: type[object]) -> tuple[str, ...]:
+    """Return ordered dataclass field names declared on ``cls``."""
+    raw_fields: object = getattr(cls, "__dataclass_fields__", None)
+    assert isinstance(raw_fields, Mapping), f"{cls.__name__} must be a dataclass"
+    typed_fields = cast(Mapping[str, object], raw_fields)
+    return tuple(typed_fields.keys())
+
+
 def _instance_shallow_footprint(obj: object) -> int:
     """Measure shallow instance bytes: ``sys.getsizeof(obj)`` plus ``__dict__`` when present."""
     total = sys.getsizeof(obj)
@@ -1159,8 +1269,8 @@ def _instance_shallow_footprint(obj: object) -> int:
     return total
 
 
-def test_perf_6a_all_six_core_dtos_use_slots_and_reduce_memory_footprint() -> None:
-    """All 6 core DTOs must define __slots__, omit __dict__, and beat unslotted footprints."""
+def test_perf_6a_all_ten_core_dtos_use_slots_and_reduce_memory_footprint() -> None:
+    """All 10 core DTOs must define __slots__, omit __dict__, and beat unslotted footprints."""
     dto_pairs: tuple[tuple[str, type[object], object, object], ...] = (
         (
             "UserProfile",
@@ -1230,10 +1340,86 @@ def test_perf_6a_all_six_core_dtos_use_slots_and_reduce_memory_footprint() -> No
                 identity_block="id", group_context_block="ctx", strip_builtin_indices=()
             ),
         ),
+        (
+            "FollowupState",
+            FollowupState,
+            FollowupState(last_bot_reply_ts=1234.5, consecutive_turns=2),
+            _UnslottedFollowupState(last_bot_reply_ts=1234.5, consecutive_turns=2),
+        ),
+        (
+            "FollowupCandidateInput",
+            FollowupCandidateInput,
+            FollowupCandidateInput(
+                group_key="bench_platform:<GROUP_ID_BENCH>",
+                sender_id="test_partner_uid_1",
+                sender_role="partner",
+                plain_text="那明天呢？",
+                normalized_text="那明天呢？",
+                has_image=False,
+                is_at_or_wake=False,
+                is_command=False,
+                mentions_other=False,
+                mentions_all=False,
+                reply_to_other=False,
+                bot_self_id="test_bot_uid_1",
+            ),
+            _UnslottedFollowupCandidateInput(
+                group_key="bench_platform:<GROUP_ID_BENCH>",
+                sender_id="test_partner_uid_1",
+                sender_role="partner",
+                plain_text="那明天呢？",
+                normalized_text="那明天呢？",
+                has_image=False,
+                is_at_or_wake=False,
+                is_command=False,
+                mentions_other=False,
+                mentions_all=False,
+                reply_to_other=False,
+                bot_self_id="test_bot_uid_1",
+            ),
+        ),
+        (
+            "FollowupDecision",
+            FollowupDecision,
+            FollowupDecision(
+                allowed=True,
+                reason="passed",
+                needs_intent_gate=True,
+                remaining_seconds=42.5,
+                consecutive_turns=1,
+            ),
+            _UnslottedFollowupDecision(
+                allowed=True,
+                reason="passed",
+                needs_intent_gate=True,
+                remaining_seconds=42.5,
+                consecutive_turns=1,
+            ),
+        ),
+        (
+            "IntentGateDecision",
+            IntentGateDecision,
+            IntentGateDecision(
+                allowed=True,
+                reason="intent_yes",
+                raw_answer="YES",
+                used_fallback=False,
+            ),
+            _UnslottedIntentGateDecision(
+                allowed=True,
+                reason="intent_yes",
+                raw_answer="YES",
+                used_fallback=False,
+            ),
+        ),
     )
 
+    assert len(dto_pairs) == 10
     summary_parts: list[str] = []
     for name, dto_cls, slotted_inst, plain_inst in dto_pairs:
+        assert _dataclass_field_names(dto_cls) == _dataclass_field_names(type(plain_inst)), (
+            f"{name} control dataclass fields diverged from core.models.{name}"
+        )
         assert hasattr(dto_cls, "__slots__"), f"{name} must declare __slots__"
         assert not hasattr(slotted_inst, "__dict__"), f"{name} instance must not have __dict__"
         assert hasattr(plain_inst, "__dict__"), f"Control class for {name} must have __dict__"
@@ -1251,7 +1437,7 @@ def test_perf_6a_all_six_core_dtos_use_slots_and_reduce_memory_footprint() -> No
         reduction_pct = (1.0 - (slotted_bytes / plain_bytes)) * 100.0
         summary_parts.append(f"{name}={slotted_bytes}B/{plain_bytes}B (-{reduction_pct:.0f}%)")
 
-    print("\n[MEM]  6a. Core DTO __slots__ footprint: " + ", ".join(summary_parts))
+    print("\n[MEM]  6a. 10 Core DTOs __slots__ footprint: " + ", ".join(summary_parts))
 
 
 def test_perf_6b_ring_buffer_two_level_lru_bounded_memory_anti_leak() -> None:
@@ -1370,3 +1556,248 @@ def test_perf_6b_ring_buffer_two_level_lru_bounded_memory_anti_leak() -> None:
         f"groups={len(deques)}/16 | seq_tables={len(seq_counters)}/16 | "
         f"cursor_groups={len(cursors)}/16 | hot_group_cursors_capped=64/64"
     )
+
+
+# ==============================================================================
+# Group 7: Wave 5 (v1.2) FollowupTracker Bounded LRU/TTL & peek_recent Benchmark
+# ==============================================================================
+
+
+def _naive_peek_recent(
+    buffers: Mapping[str, deque[GroupRecord]],
+    group_key: str,
+    limit: int = 5,
+) -> list[GroupRecord]:
+    """Naive baseline ``peek_recent`` that materializes the entire deque before tail slicing."""
+    if limit <= 0:
+        return []
+    dq = buffers.get(group_key)
+    if not dq:
+        return []
+    return [record for record in dq][-limit:]
+
+
+def test_perf_7a_followup_tracker_two_level_lru_lazy_ttl_and_zero_tasks() -> None:
+    """FollowupTracker must enforce 1024x512 bounded LRU, 600s lazy TTL, and 0 background tasks."""
+    now = 1_000.0
+    tracker = FollowupTracker(clock=lambda: now)
+
+    # Verify default contract bounds (1024 groups x 512 users, 600s stale TTL) and __slots__
+    assert tracker.max_groups == DEFAULT_MAX_TRACKED_GROUPS == 1_024
+    assert tracker.max_users_per_group == DEFAULT_MAX_TRACKED_USERS_PER_GROUP == 512
+    assert tracker.stale_ttl_seconds == DEFAULT_STALE_TTL_SECONDS == 600.0
+    assert hasattr(FollowupTracker, "__slots__")
+    assert not hasattr(tracker, "__dict__")
+    with pytest.raises(AttributeError):
+        object.__setattr__(tracker, "_unexpected_dynamic_attr", 1)
+
+    # Phase A: Flood 700 distinct users (> default 512 cap) into a single hot group,
+    # promoting user #184 (second-oldest among the 512 survivors 183..694) before #695..#699.
+    hot_group = "bench_platform:<GROUP_ID_FOLLOWUP_HOT>"
+    promoted_uid = "test_member_uid_0184"
+    for uid_idx in range(695):
+        tracker.mark_bot_replied(
+            hot_group,
+            f"test_member_uid_{uid_idx:04d}",
+            is_followup=False,
+        )
+    promoted_state = tracker.get_state(hot_group, promoted_uid)
+    assert promoted_state is not None and promoted_state.consecutive_turns == 0
+
+    for uid_idx in range(695, 700):
+        tracker.mark_bot_replied(
+            hot_group,
+            f"test_member_uid_{uid_idx:04d}",
+            is_followup=False,
+        )
+
+    groups = _get_tracker_groups(tracker)
+    assert tracker.group_count() == 1
+    assert tracker.total_entries() == 512
+    assert len(groups[hot_group]) == 512
+    assert promoted_uid in groups[hot_group]
+    for evicted_uid_idx in (0, 100, 183, 185, 186, 187, 188):
+        assert f"test_member_uid_{evicted_uid_idx:04d}" not in groups[hot_group]
+    for retained_uid_idx in (184, 189, 694, 695, 699):
+        assert f"test_member_uid_{retained_uid_idx:04d}" in groups[hot_group]
+
+    # Phase B: Flood 1,200 distinct groups (> default 1,024 cap), promoting group #172
+    # (second-oldest among surviving 171..1194) right before inserting final 5 groups 1195..1199.
+    promoted_group = "bench_platform:<GROUP_ID_FU_0172>"
+    for grp_idx in range(1_195):
+        tracker.mark_bot_replied(
+            f"bench_platform:<GROUP_ID_FU_{grp_idx:04d}>",
+            f"test_member_uid_g{grp_idx:04d}",
+            is_followup=False,
+        )
+    refreshed_promoted = tracker.mark_bot_replied(
+        promoted_group,
+        "test_member_uid_g0172",
+        is_followup=True,
+    )
+    assert refreshed_promoted.consecutive_turns == 1
+
+    for grp_idx in range(1_195, 1_200):
+        tracker.mark_bot_replied(
+            f"bench_platform:<GROUP_ID_FU_{grp_idx:04d}>",
+            f"test_member_uid_g{grp_idx:04d}",
+            is_followup=False,
+        )
+
+    assert tracker.group_count() == 1_024
+    assert len(groups) == 1_024
+    assert hot_group not in groups
+    assert promoted_group in groups
+    for evicted_grp_idx in (0, 100, 171, 173, 174, 175, 176):
+        assert f"bench_platform:<GROUP_ID_FU_{evicted_grp_idx:04d}>" not in groups
+    for retained_grp_idx in (172, 177, 1_194, 1_195, 1_199):
+        assert f"bench_platform:<GROUP_ID_FU_{retained_grp_idx:04d}>" in groups
+    for bucket in groups.values():
+        assert len(bucket) <= 512
+
+    # Phase C: Monotonic virtual clock lazy TTL expiration on read and write (stale_ttl=600.0s)
+    ttl_now = 2_000.0
+    ttl_tracker = FollowupTracker(clock=lambda: ttl_now)
+    ttl_group_a = "bench_platform:<GROUP_ID_TTL_A>"
+    ttl_group_b = "bench_platform:<GROUP_ID_TTL_B>"
+    for idx in range(50):
+        ttl_tracker.mark_bot_replied(
+            ttl_group_a, f"test_member_uid_ttl_{idx:02d}", is_followup=False
+        )
+    ttl_tracker.mark_bot_replied(ttl_group_b, "test_member_uid_ttl_solo", is_followup=False)
+    assert ttl_tracker.group_count() == 2
+    assert ttl_tracker.total_entries() == 51
+
+    # Exact boundary (elapsed == 600.0s) remains valid
+    ttl_now = 2_600.0
+    assert ttl_tracker.get_state(ttl_group_b, "test_member_uid_ttl_solo") is not None
+
+    # Past TTL (elapsed > 600.0s): read-side lazy eviction also recycles emptied group bucket
+    ttl_now = 2_600.001
+    assert ttl_tracker.get_state(ttl_group_b, "test_member_uid_ttl_solo") is None
+    ttl_groups = _get_tracker_groups(ttl_tracker)
+    assert ttl_group_b not in ttl_groups
+
+    # Write-side amortized head cleanup evicts all 50 stale entries in ttl_group_a in one write
+    ttl_tracker.mark_bot_replied(ttl_group_a, "test_member_uid_fresh", is_followup=False)
+    assert ttl_tracker.group_count() == 1
+    assert ttl_tracker.total_entries() == 1
+    assert list(ttl_groups[ttl_group_a].keys()) == ["test_member_uid_fresh"]
+
+    # Phase D: Prove zero background coroutines / asyncio tasks are ever spawned
+    async def _verify_zero_background_tasks() -> tuple[int, int]:
+        before = len(asyncio.all_tasks())
+        async_tracker = FollowupTracker()
+        for idx in range(64):
+            gkey = f"bench_platform:<GROUP_ID_ASYNC_{idx:02d}>"
+            uid = f"test_member_uid_async_{idx:02d}"
+            async_tracker.mark_bot_replied(gkey, uid, is_followup=False)
+            _ = async_tracker.get_state(gkey, uid)
+            async_tracker.clear_user(gkey, uid)
+        async_tracker.clear_group("bench_platform:<GROUP_ID_ASYNC_00>")
+        after = len(asyncio.all_tasks())
+        return before, after
+
+    tasks_before, tasks_after = asyncio.run(_verify_zero_background_tasks())
+    assert tasks_before == tasks_after == 1
+
+    print(
+        "\n[MEM]  7a. FollowupTracker bounded LRU + lazy TTL guard "
+        f"(700 users + 1,200 groups, stale_ttl=600s): "
+        f"groups={tracker.group_count()}/1024 | max_users_cap=512/512 | "
+        f"post_ttl_entries={ttl_tracker.total_entries()} | background_tasks=0"
+    )
+
+
+def test_perf_7b_ring_buffer_peek_recent_o_limit_early_stop_and_zero_cursor_side_effects() -> None:
+    """N=500 full buffer peek_recent(limit=5): O(limit) early stop with zero cursor/LRU mutation."""
+    target_group = "bench_platform:<GROUP_ID_PEEK_TARGET>"
+    other_group = "bench_platform:<GROUP_ID_PEEK_OTHER>"
+    buf = GroupRingBuffer(max_size=500, clock=lambda: "12:00:00")
+
+    for idx in range(1, 501):
+        buf.append_user_message(
+            group_key=target_group,
+            sender_id=f"test_member_uid_{idx % 20}",
+            sender_tag=f"<MEMBER_{idx % 20}>",
+            content=f"群聊只读切片基准消息第 {idx} 条",
+            umo=f"bench_platform:GroupMessage:test_member_uid_{idx % 20}_<GROUP_ID_PEEK_TARGET>",
+        )
+
+    # Establish explicit per-UMO cursors on target_group before touching other_group as MRU
+    umo_a = "bench_platform:GroupMessage:test_member_uid_a_<GROUP_ID_PEEK_TARGET>"
+    umo_b = "bench_platform:GroupMessage:test_member_uid_b_<GROUP_ID_PEEK_TARGET>"
+    _ = buf.fetch_delta(target_group, umo_a, initial_inject=5)
+    _ = buf.fetch_delta(target_group, umo_b, initial_inject=10)
+    _get_buffer_cursors(buf)[target_group][umo_a] = 120
+    _get_buffer_cursors(buf)[target_group][umo_b] = 350
+
+    for idx in range(1, 6):
+        buf.append_user_message(
+            group_key=other_group,
+            sender_id="test_member_uid_other",
+            sender_tag="<OTHER_MEMBER>",
+            content=f"对照组群消息第 {idx} 条",
+            umo="bench_platform:GroupMessage:test_member_uid_other_<GROUP_ID_PEEK_OTHER>",
+        )
+
+    deques = _get_buffer_deques(buf)
+    cursors = _get_buffer_cursors(buf)
+    seq_counters = _get_buffer_seq_counters(buf)
+    assert len(deques[target_group]) == 500
+    assert list(deques.keys()) == [target_group, other_group]
+
+    buffers_order_before = list(deques.keys())
+    cursors_before = {gkey: list(tbl.items()) for gkey, tbl in cursors.items()}
+    seq_counters_before = dict(seq_counters)
+
+    # Strict functional equivalence, defensive copy, and zero-allocation unknown/edge checks
+    expected = _naive_peek_recent(deques, target_group, limit=5)
+    actual = buf.peek_recent(target_group, limit=5)
+    assert actual == expected
+    assert [r.seq for r in actual] == [496, 497, 498, 499, 500]
+    actual.clear()
+    assert len(deques[target_group]) == 500
+    assert buf.peek_recent("bench_platform:<GROUP_ID_UNKNOWN>", limit=5) == []
+    assert "bench_platform:<GROUP_ID_UNKNOWN>" not in deques
+    assert buf.peek_recent(target_group, limit=0) == []
+    assert buf.peek_recent(target_group, limit=-5) == []
+
+    # Verify zero mutation to _buffers LRU order, _cursors, or _seq_counters
+    assert list(deques.keys()) == buffers_order_before
+    assert {gkey: list(tbl.items()) for gkey, tbl in cursors.items()} == cursors_before
+    assert dict(seq_counters) == seq_counters_before
+
+    # Warm-up
+    for _ in range(200):
+        _ = _naive_peek_recent(deques, target_group, limit=5)
+        _ = buf.peek_recent(target_group, limit=5)
+
+    iterations = 5_000
+    gc.collect()
+    t0 = time.perf_counter()
+    naive_last: list[GroupRecord] = []
+    for _ in range(iterations):
+        naive_last = _naive_peek_recent(deques, target_group, limit=5)
+    naive_us = ((time.perf_counter() - t0) / iterations) * 1_000_000.0
+
+    gc.collect()
+    t1 = time.perf_counter()
+    opt_last: list[GroupRecord] = []
+    for _ in range(iterations):
+        opt_last = buf.peek_recent(target_group, limit=5)
+    opt_us = ((time.perf_counter() - t1) / iterations) * 1_000_000.0
+
+    assert opt_last == naive_last == expected
+    assert list(deques.keys()) == buffers_order_before
+    assert {gkey: list(tbl.items()) for gkey, tbl in cursors.items()} == cursors_before
+    assert dict(seq_counters) == seq_counters_before
+
+    speedup = _report_benchmark(
+        "7b. GroupRingBuffer N=500 peek_recent(limit=5) O(limit) early-stop vs full scan",
+        iterations=iterations,
+        naive_us=naive_us,
+        opt_us=opt_us,
+    )
+    assert opt_us < 20.0, f"Expected ultra-low peek_recent latency (<20 µs/op), got {opt_us:.3f}"
+    assert speedup >= 5.0, f"Expected >= 5x speedup, got {speedup:.2f}x"

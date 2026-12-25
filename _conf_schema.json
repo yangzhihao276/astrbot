@@ -100,5 +100,70 @@
     "type": "list",
     "default": [],
     "hint": "支持填写裸群号 <GROUP_ID> 或带平台前缀 <PLATFORM_ID>:<GROUP_ID>；命中黑名单的群始终跳过。"
+  },
+  "followup_enable": {
+    "description": "启用群聊连续对话粘性窗口（免唤醒续聊）",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭（升级零影响）。开启后，机器人回复某成员并在窗口期内收到其后续追问时，无需重复 @ 机器人即可续聊（流式响应模式下宿主不触发发送完成钩子，粘性窗口不会刷新）。"
+  },
+  "followup_scope": {
+    "description": "免唤醒续聊生效范围",
+    "type": "string",
+    "default": "partner_only",
+    "options": [
+      "partner_only",
+      "all"
+    ],
+    "hint": "partner_only 表示仅对 partner_ids 中的亲密伴侣开启免唤醒续聊；all 表示群内所有成员均拥有各自独立的粘性窗口。"
+  },
+  "followup_window_seconds": {
+    "description": "连续对话粘性窗口时长（秒）",
+    "type": "int",
+    "default": 60,
+    "hint": "合法范围 [5, 600]，超界自动裁剪。机器人回复该用户后在此时间窗内可免 @ 续聊，超时自动关闭窗口。"
+  },
+  "followup_max_turns": {
+    "description": "单次窗口内最大连续免唤醒轮次",
+    "type": "int",
+    "default": 5,
+    "hint": "合法范围 [1, 20]，超界自动裁剪。达到上限后需再次 @ 机器人或使用唤醒词重置计数，防止无限自激。"
+  },
+  "followup_exclude_prefixes": {
+    "description": "免唤醒续聊排除前缀列表",
+    "type": "list",
+    "default": [],
+    "hint": "以列表内任一前缀开头的消息（不区分大小写）不会触发免唤醒续聊，例如自定义表情指令或特定群内口令前缀。"
+  },
+  "followup_intent_gate_enable": {
+    "description": "启用第二级轻量小模型意图门禁",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭，仅在 followup_enable 为 true 时生效。开启后，硬规则放行的候选续聊会交由轻量小模型判定 YES/NO，进一步拦截群友间闲聊插话。"
+  },
+  "followup_intent_provider_id": {
+    "description": "意图门禁使用的轻量模型提供商",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "可在 AstrBot WebUI 下拉直选已配置的轻量快速模型提供商（例如 <FAST_INTENT_PROVIDER_ID>）；留空时将按 followup_intent_fallback_allow 降级处理。"
+  },
+  "followup_intent_context_messages": {
+    "description": "意图门禁参考的最近群聊上下文条数",
+    "type": "int",
+    "default": 5,
+    "hint": "合法范围 [1, 12]，超界自动裁剪。以只读切片方式读取最近群消息供小模型判断语境，不影响成员增量游标。"
+  },
+  "followup_intent_timeout_seconds": {
+    "description": "意图门禁单次判定超时时间（秒）",
+    "type": "float",
+    "default": 3.0,
+    "hint": "合法范围 [0.5, 15.0]，超界自动裁剪。超时后自动中断门禁调用并按 followup_intent_fallback_allow 安全降级，避免阻塞群消息链路。"
+  },
+  "followup_intent_fallback_allow": {
+    "description": "意图门禁不可用或超时时是否降级放行",
+    "type": "bool",
+    "default": false,
+    "hint": "默认 false（保守拦截）。仅在提供商缺失、超时或调用异常时生效；小模型正常返回但无法解析 YES/NO 时始终安全拒绝。"
   }
 }

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .models import GroupRecord, SenderIdentity
+from .models import FollowupState, GroupRecord, SenderIdentity
 
 
 class IdentityLookupPort(Protocol):
@@ -72,6 +72,44 @@ class GroupBufferPort(Protocol):
         """Resize per-group ring buffer capacity while preserving recent records."""
         ...
 
+    def peek_recent(self, group_key: str, limit: int = 5) -> list[GroupRecord]:
+        """Return up to ``limit`` recent records in ascending ``seq`` order without side effects.
+
+        Must not create an empty bucket for an unknown ``group_key``, and must not
+        read or mutate any per-UMO cursors.
+        """
+        ...
+
+
+class FollowupTrackerPort(Protocol):
+    """Port for per-(group, user) follow-up sticky window state tracking."""
+
+    def get_state(self, group_key: str, sender_id: str) -> FollowupState | None:
+        """Return active sticky window state, lazily evicting stale entries as ``None``."""
+        ...
+
+    def mark_bot_replied(
+        self,
+        group_key: str,
+        sender_id: str,
+        *,
+        is_followup: bool,
+    ) -> FollowupState:
+        """Record a bot reply and refresh monotonic timestamp and consecutive turn count."""
+        ...
+
+    def clear_user(self, group_key: str, sender_id: str) -> None:
+        """Clear sticky window state for a specific ``(group_key, sender_id)``."""
+        ...
+
+    def clear_group(self, group_key: str) -> None:
+        """Clear all sticky window states belonging to ``group_key``."""
+        ...
+
+    def now(self) -> float:
+        """Return current monotonic clock seconds (supports deterministic test clocks)."""
+        ...
+
 
 class TextPartLike(Protocol):
     """Static-typing-only protocol for host message parts exposing a ``.text`` property."""
@@ -81,6 +119,7 @@ class TextPartLike(Protocol):
 
 
 __all__ = (
+    "FollowupTrackerPort",
     "GroupBufferPort",
     "IdentityLookupPort",
     "TextPartLike",

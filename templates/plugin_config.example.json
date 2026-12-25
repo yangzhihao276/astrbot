@@ -19,5 +19,15 @@
   "group_whitelist": [
     "<PLATFORM_ID>:<GROUP_ID_A>"
   ],
-  "group_blacklist": []
+  "group_blacklist": [],
+  "followup_enable": false,
+  "followup_scope": "partner_only",
+  "followup_window_seconds": 60,
+  "followup_max_turns": 5,
+  "followup_exclude_prefixes": [],
+  "followup_intent_gate_enable": false,
+  "followup_intent_provider_id": "<FAST_INTENT_PROVIDER_ID>",
+  "followup_intent_context_messages": 5,
+  "followup_intent_timeout_seconds": 3.0,
+  "followup_intent_fallback_allow": false
 }

@@ -1,10 +1,11 @@
 # 02 数据模型、配置 Schema 与脱敏契约
 
 > **文档归属**：权威设计事实源（SSOT）  
-> **契约版本**：`CONTRACT_VERSION = "1.1"`（向后兼容 `1.0`）  
-> **适用阶段**：Wave 0（清单与 Schema）、Wave 1（模型与配置解析）、Wave 2~3（全模块消费）
+> **插件版本**：`v0.2.0`  
+> **契约版本**：`CONTRACT_VERSION = "1.2"`（向后兼容 `1.1` / `1.0`）  
+> **适用阶段**：Wave 0（清单与 Schema）、Wave 1（模型与配置解析）、Wave 2~3（全模块消费）、Wave 5（`v0.2.0` 免唤醒续聊与轻量意图门禁）
 
-本文冻结 `astrbot_plugin_group_awareness` 的全部核心数据结构、不变量、`group_key` 命名规范、`_conf_schema.json` 17 项配置键及脏值兜底规则、`metadata.yaml` 元信息契约，以及全仓脱敏规范。
+本文冻结 `astrbot_plugin_group_awareness` 的全部核心数据结构、不变量、`group_key` 命名规范、`_conf_schema.json` 27 项配置键及脏值兜底规则、`metadata.yaml` 元信息契约，以及全仓脱敏规范。
 
 ---
 
@@ -15,22 +16,27 @@
 ```python
 from typing import Final
 
-CONTRACT_VERSION: Final[str] = "1.1"
+CONTRACT_VERSION: Final[str] = "1.2"
 ```
 
-- 全部 **6 个核心跨层 DTO**（`UserProfile`、`SenderIdentity`、`GroupRecord`、`PluginSettings`、`NormalizedMessage`、`PromptBlocks`）均**强制声明 `@dataclass(frozen=True, slots=True)`**，消除逐实例 `__dict__` 内存开销并加速热路径属性访问；禁止在模块间传递裸 `dict` 或 AstrBot 宿主对象（如 `AstrMessageEvent`、`ProviderRequest`、`AstrBotConfig`）。
+- 全部 **10 个核心跨层 DTO**（既有 6 个：`UserProfile`、`SenderIdentity`、`GroupRecord`、`PluginSettings`、`NormalizedMessage`、`PromptBlocks`；`v1.2` 新增 4 个：`FollowupState`、`FollowupCandidateInput`、`FollowupDecision`、`IntentGateDecision`）均**强制声明 `@dataclass(frozen=True, slots=True)`**，消除逐实例 `__dict__` 内存开销并加速热路径属性访问；禁止在模块间传递裸 `dict` 或 AstrBot 宿主对象（如 `AstrMessageEvent`、`ProviderRequest`、`AstrBotConfig`）。
 - `core/models.py` 仅允许导入 Python 3.11+ 标准库（`dataclasses`, `types`, `typing`）。
 
 ---
 
 ## 2. 核心不可变数据模型与 DTO 契约（`core/models.py`）
 
-### 2.1 `RoleType`
+### 2.1 `RoleType` 与 `FollowupScopeType`
 发送者或记录归属角色字面量类型：
 
 ```python
-RoleType = Literal["partner", "known", "member", "bot"]
+from typing import Literal, TypeAlias
+
+RoleType: TypeAlias = Literal["partner", "known", "member", "bot"]
+FollowupScopeType: TypeAlias = Literal["partner_only", "all"]
 ```
+
+`RoleType` 取值约定：
 
 | 取值 | 含义 | 触发来源 |
 |---|---|---|
@@ -38,6 +44,13 @@ RoleType = Literal["partner", "known", "member", "bot"]
 | `"known"` | 已备注熟人/群友 | 未命中 `partner_ids`，但精确命中 `PluginSettings.user_profiles` |
 | `"member"` | 普通群友 | 其余普通用户 |
 | `"bot"` | 机器人自身 | 仅用于机器人群回复记录标注 |
+
+`FollowupScopeType` 取值约定（`v1.2` 新增）：
+
+| 取值 | 含义 | 行为约束 |
+|---|---|---|
+| `"partner_only"` | 仅伴侣免唤醒续聊（默认） | 仅当 `sender_role == "partner"` 时允许进入连续对话粘性窗口判定，普通/已备注群友短路返回 `scope_excluded` |
+| `"all"` | 全员独立窗口免唤醒续聊 | 群内全部合法发言者均可基于各自的 `(group_key, sender_id)` 独立粘性窗口参与免唤醒续聊 |
 
 ### 2.2 `UserProfile`
 已备注群友的外号与关系说明结构（源自 `user_profiles_json` 解析结果）：
@@ -121,7 +134,7 @@ class GroupRecord:
 | `rendered_line` | `str`（派生只读，`init=False, repr=False, compare=False`） | `__post_init__` 中按冻结格式一次预计算的单行展示文本；下游 `PromptBuilder` 直接消费，零重复拼接，且不破坏 `v1.0` 构造签名与相等性比较 |
 
 ### 2.5 `PluginSettings`
-由 `core/config.py` 从宿主配置映射解析出的**不可变强类型配置快照**（保留全部 17 项冻结字段，并在 `v1.1` 新增 3 个 O(1) `frozenset` 派生索引）：
+由 `core/config.py` 从宿主配置映射解析出的**不可变强类型配置快照**（保留全部 17 项既有冻结字段，在 `v1.2` 追加 10 项续聊与轻量意图门禁配置字段及 `followup_exclude_prefixes_lower` 派生只读元组）：
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -150,14 +163,34 @@ class PluginSettings:
     )
     group_whitelist: tuple[str, ...] = ()
     group_blacklist: tuple[str, ...] = ()
+    # v1.2 新增：功能 2 连续对话粘性窗口 + 功能 3 可选轻量小模型意图门禁
+    followup_enable: bool = False
+    followup_scope: FollowupScopeType = "partner_only"
+    followup_window_seconds: int = 60
+    followup_max_turns: int = 5
+    followup_exclude_prefixes: tuple[str, ...] = ()
+    followup_intent_gate_enable: bool = False
+    followup_intent_provider_id: str = ""
+    followup_intent_context_messages: int = 5
+    followup_intent_timeout_seconds: float = 3.0
+    followup_intent_fallback_allow: bool = False
+    # 派生只读索引（init=False, repr=False, compare=False）
     partner_id_set: frozenset[str] = field(init=False, repr=False, compare=False)
     group_whitelist_set: frozenset[str] = field(init=False, repr=False, compare=False)
     group_blacklist_set: frozenset[str] = field(init=False, repr=False, compare=False)
+    followup_exclude_prefixes_lower: tuple[str, ...] = field(
+        init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "partner_id_set", frozenset(self.partner_ids))
         object.__setattr__(self, "group_whitelist_set", frozenset(self.group_whitelist))
         object.__setattr__(self, "group_blacklist_set", frozenset(self.group_blacklist))
+        object.__setattr__(
+            self,
+            "followup_exclude_prefixes_lower",
+            tuple(prefix.lower() for prefix in self.followup_exclude_prefixes),
+        )
 ```
 
 **关键不变量（经 `parse_plugin_settings` 强制保证）**：
@@ -166,8 +199,14 @@ class PluginSettings:
 - `1 <= initial_inject_messages <= max_inject_messages`
 - `20 <= max_chars_per_message <= 2000`
 - `bot_display_name`、`partner_label`、`partner_hint`、`member_hint` 均非空字符串
-- `partner_ids`、`group_whitelist`、`group_blacklist` 均为去重、去空白后的不可变 `tuple[str, ...]`
-- `partner_id_set`、`group_whitelist_set`、`group_blacklist_set` 均在 `__post_init__` 中通过 `object.__setattr__` 自动同步生成，用于 O(1) 成员判定，且均标记 `init=False, repr=False, compare=False` 以 100% 向后兼容 `v1.0` 构造与比较语义
+- `partner_ids`、`group_whitelist`、`group_blacklist`、`followup_exclude_prefixes` 均为去重、去空白、忽略空项后的不可变 `tuple[str, ...]`
+- `followup_scope` 严格限定为 `"partner_only"` 或 `"all"`
+- `5 <= followup_window_seconds <= 600`
+- `1 <= followup_max_turns <= 20`
+- `followup_intent_provider_id` 为去首尾空白后的字符串（允许空串表示未配置）
+- `1 <= followup_intent_context_messages <= 12`
+- `0.5 <= followup_intent_timeout_seconds <= 15.0`（且为有限实数，拒绝 `bool`、`NaN`、`±inf`）
+- `partner_id_set`、`group_whitelist_set`、`group_blacklist_set`、`followup_exclude_prefixes_lower` 均在 `__post_init__` 中通过 `object.__setattr__` 自动同步生成，且均标记 `init=False, repr=False, compare=False` 以 100% 向后兼容构造与比较语义
 - `user_profiles` 为只读 `MappingProxyType[str, UserProfile]`（外层无法原地修改），对应 `_conf_schema.json` 中的 `user_profiles_json`
 
 ### 2.6 `NormalizedMessage`
@@ -218,6 +257,89 @@ class PromptBlocks:
 - `strip_builtin_indices` 为严格升序、无重复的非负整数索引元组，对应宿主 `req.extra_user_content_parts` 中需剥离的内置残缺群上下文位置。
 - 注入顺序严格固定为：先 `identity_block`（若非 `None`），后 `group_context_block`（若非 `None`），且 `injection_texts` 直接返回字面量元组不分配中间列表。
 
+### 2.8 `FollowupState`（`v1.2` 新增）
+记录某群内某用户的连续对话粘性窗口状态（由 `FollowupTracker` 维护）：
+
+```python
+@dataclass(frozen=True, slots=True)
+class FollowupState:
+    last_bot_reply_ts: float
+    consecutive_turns: int = 0
+```
+
+**不变量**：
+- `last_bot_reply_ts` 必须来自单调时钟（`time.monotonic()` 或单测注入的虚拟单调时钟），单位为秒。
+- `consecutive_turns >= 0`：经正常显式唤醒完成回复后重置为 `0`；每次经免唤醒续聊触发并完成回复后自增 `+1`。
+
+### 2.9 `FollowupCandidateInput`（`v1.2` 新增）
+由 Layer 4（`main.py`）从宿主消息事件中提取并传递给 Layer 2（`core/followup.py`）的候选续聊评估输入 DTO：
+
+```python
+@dataclass(frozen=True, slots=True)
+class FollowupCandidateInput:
+    group_key: str
+    sender_id: str
+    sender_role: RoleType
+    plain_text: str
+    normalized_text: str
+    has_image: bool = False
+    is_at_or_wake: bool = False
+    is_command: bool = False
+    mentions_other: bool = False
+    mentions_all: bool = False
+    reply_to_other: bool = False
+    bot_self_id: str = ""
+```
+
+**字段语义**：
+| 字段 | 类型 | 语义说明 |
+|---|---|---|
+| `group_key` | `str` | 规范化群隔离键（`f"{platform_id}:{group_id}"`） |
+| `sender_id` | `str` | 发送者真实平台 User ID（去首尾空白） |
+| `sender_role` | `RoleType` | 由 `IdentityResolver` 判定的发送者角色 |
+| `plain_text` | `str` | 仅由消息链中 `Plain` 文本提取并规整后的纯用户文本（不含 `[表情]`/`[语音]`/`[文件]` 等占位符，供前缀排除与无意义文本判定使用） |
+| `normalized_text` | `str` | 经 `MessageFormatter` 归一化后的完整单行消息文本 |
+| `has_image` | `bool` | 消息是否包含图片组件（纯图片消息允许跳过 `empty_or_punctuation` 拦截） |
+| `is_at_or_wake` | `bool` | 宿主是否已判定本条消息命中 `@机器人` 或唤醒词 |
+| `is_command` | `bool` | 本条消息是否为斜杠命令或已被宿主解析为命令 |
+| `mentions_other` | `bool` | 是否 `@` 了除机器人自身以外的其他群成员 |
+| `mentions_all` | `bool` | 是否包含 `@全体成员`（兼容 `AtAll` 与 `At(qq="all")`） |
+| `reply_to_other` | `bool` | 是否引用回复了除机器人以外的其他已知成员（未知发送者 `None`/`""`/`0`/`"0"` 必须置 `False`） |
+| `bot_self_id` | `str` | 当前机器人自身平台 ID（可为空串） |
+
+### 2.10 `FollowupDecision`（`v1.2` 新增）
+由 `core/followup.py` 中 `evaluate_followup_candidate` 输出的功能 2 硬规则漏斗判定结果 DTO：
+
+```python
+@dataclass(frozen=True, slots=True)
+class FollowupDecision:
+    allowed: bool
+    reason: str
+    needs_intent_gate: bool = False
+    remaining_seconds: float = 0.0
+    consecutive_turns: int = 0
+```
+
+**不变量**：
+- 当 `allowed is False` 时，`needs_intent_gate` 恒为 `False`，且 `reason` 必为以下短路原因之一：`disabled`、`already_woken`、`command`、`scope_excluded`、`no_active_window`、`window_expired`、`max_turns_reached`、`mentions_all`、`mentions_other`、`reply_to_other`、`excluded_prefix`、`empty_or_punctuation`。
+- 当 `allowed is True` 时，`reason` 恒为 `"passed"`，`needs_intent_gate` 等于 `settings.followup_intent_gate_enable`，`remaining_seconds >= 0.0`。
+
+### 2.11 `IntentGateDecision`（`v1.2` 新增）
+功能 3 轻量小模型意图门禁解析或异常降级后的判定结果 DTO：
+
+```python
+@dataclass(frozen=True, slots=True)
+class IntentGateDecision:
+    allowed: bool
+    reason: str
+    raw_answer: str = ""
+    used_fallback: bool = False
+```
+
+**不变量**：
+- `parse_intent_gate_answer` 产出的 `reason` 严格限定为 `"intent_yes"`（`allowed=True`）、`"intent_no"`（`allowed=False`）或 `"intent_unparseable"`（`allowed=False`），且 `used_fallback` 恒为 `False`。
+- Layer 4 仅在 Provider 缺失、超时或推理异常时根据 `followup_intent_fallback_allow` 构造 `used_fallback=True` 的降级决策（详见 [`04_prompt_and_interaction_spec.md`](./04_prompt_and_interaction_spec.md) 第 7.3 节）。
+
 ---
 
 ## 3. `group_key` 群隔离键规范
@@ -237,9 +359,9 @@ def make_group_key(platform_id: str, group_id: str) -> str:
 
 ---
 
-## 4. `_conf_schema.json` 17 项冻结配置契约与校验规则
+## 4. `_conf_schema.json` 27 项冻结配置契约与校验规则
 
-`_conf_schema.json` 共冻结 **17 个配置键**。键名、AstrBot WebUI 类型及安全默认值如下表所示，任何实现不得增删或重命名冻结键：
+`_conf_schema.json` 共冻结 **27 个配置键**（既有 17 项保持 100% 向后兼容，第 18~27 项为 `v1.2` 新增的两级漏斗免唤醒续聊配置）。键名、AstrBot WebUI 类型及安全默认值如下表所示，任何实现不得增删或重命名冻结键：
 
 | # | 配置键（冻结） | Schema `type` | 默认值 | 合法范围 / 格式 | 脏值校验与兜底规则（`core/config.py`） |
 |---|---|---|---|---|---|
@@ -260,12 +382,22 @@ def make_group_key(platform_id: str, group_id: str) -> str:
 | 15 | `user_profiles_json` | `text` | `"{}"` | JSON 对象文本 | 详见第 4.1 节降级规则；解析结果映射到 `PluginSettings.user_profiles` |
 | 16 | `group_whitelist` | `list` | `[]` | 字符串列表 | 同 `partner_ids` 清洗规则；为空表示不限群；支持匹配裸 `group_id` 或 `platform_id:group_id` |
 | 17 | `group_blacklist` | `list` | `[]` | 字符串列表 | 同 `partner_ids` 清洗规则；支持匹配裸 `group_id` 或 `platform_id:group_id`；**优先级高于白名单** |
+| 18 | `followup_enable` | `bool` | `false` | 布尔值 | 同 `enabled` 布尔规则；脏值回退 `False`（**默认关闭**，确保升级至 `v0.2.0` 零非预期行为变化） |
+| 19 | `followup_scope` | `string`（附 `"options": ["partner_only", "all"]`） | `"partner_only"` | `"partner_only"` / `"all"` | 仅接受 `str` 并 `.strip()` 后校验白名单 `{"partner_only", "all"}`；非法值或非字符串回退 `"partner_only"` |
+| 20 | `followup_window_seconds` | `int` | `60` | `[5, 600]` | 拒绝 `bool`；接受 `int` 或纯整数字符串；解析失败回退 `60`；超界裁剪至 `[5, 600]` |
+| 21 | `followup_max_turns` | `int` | `5` | `[1, 20]` | 拒绝 `bool`；接受 `int` 或纯整数字符串；解析失败回退 `5`；超界裁剪至 `[1, 20]` |
+| 22 | `followup_exclude_prefixes` | `list` | `[]` | 字符串列表 | 仅接受 `list`/`tuple`/`set`，过滤非 `str`、去首尾空白、忽略空项并保序去重；脏值回退 `()` |
+| 23 | `followup_intent_gate_enable` | `bool` | `false` | 布尔值 | 同 `enabled` 布尔规则；脏值回退 `False`（仅在 `followup_enable=true` 时生效） |
+| 24 | `followup_intent_provider_id` | `string`（附 `"_special": "select_provider"`） | `""` | 字符串（支持 AstrBot WebUI 下拉直选模型提供商） | 仅接受 `str` 并 `.strip()`；非字符串回退 `""`；**默认必须为空串 `""`**，文档与提示中占位符统一用 `<FAST_INTENT_PROVIDER_ID>` |
+| 25 | `followup_intent_context_messages` | `int` | `5` | `[1, 12]` | 拒绝 `bool`；接受 `int` 或纯整数字符串；解析失败回退 `5`；超界裁剪至 `[1, 12]` |
+| 26 | `followup_intent_timeout_seconds` | `float` | `3.0` | `[0.5, 15.0]` | **拒绝 `bool` 类型**；接受 `int`/`float` 或有限实数字符串；**拒绝 `NaN` 与 `±inf`**（须满足 `math.isfinite`）；解析失败回退 `3.0`；超界裁剪至 `[0.5, 15.0]` |
+| 27 | `followup_intent_fallback_allow` | `bool` | `false` | 布尔值 | 同 `enabled` 布尔规则；脏值回退 `False`（仅当 Provider 缺失、超时或推理异常时生效，对 `intent_unparseable` 不触发） |
 
 **默认提示词文案（冻结）**：
 - `partner_hint` 默认值：`"当前发言者是你的亲密伴侣（并非普通群友）。即使在公开群聊中也要立刻认出对方，语气自然熟稔、适当偏袒护短。"`
 - `member_hint` 默认值：`"当前发言者是普通群友，请保持公开群聊应有的分寸与距离，勿当作亲密伴侣对待。"`
 
-> **Python 布尔子类陷阱提示**：在 Python 中 `isinstance(True, int)` 为 `True`。解析整型配置时，必须**先检查 `if isinstance(raw, bool): return default`**，严禁将 `True`/`False` 误转为 `1`/`0`。
+> **Python 布尔子类与特殊浮点陷阱提示**：在 Python 中 `isinstance(True, int)` 为 `True`，且 `float("nan")` / `float("inf")` 会绕过常规数值比较。解析整型与浮点配置时，必须**先检查 `if isinstance(raw, bool): return default`**，浮点配置还必须通过 `math.isfinite(parsed)` 拒绝 `NaN` 与 `±inf`。
 
 ### 4.1 `user_profiles_json` 解析与降级规范
 预期 JSON 格式（使用脱敏占位符展示，`_conf_schema.json` 的 `hint` 字段同样必须严格使用脱敏占位符）：
@@ -313,9 +445,9 @@ def make_group_key(platform_id: str, group_id: str) -> str:
 
 ```yaml
 name: astrbot_plugin_group_awareness
-desc: 在开启群聊隔离对话（unique_session）的前提下，提供按真实群号共享的全群围观上下文与基于平台 User ID 的发送者身份强识别
-help: 在 WebUI 插件配置中填写 partner_ids 与可选的 user_profiles_json 即可热生效，无需关闭 unique_session，也不修改 AstrBot 核心配置。
-version: v0.1.0
+desc: 在开启群聊隔离对话（unique_session）的前提下，提供按真实群号共享的全群围观上下文、基于平台 User ID 的发送者身份强识别，以及可选的连续对话粘性窗口与轻量意图门禁免唤醒续聊
+help: 在 WebUI 插件配置中填写 partner_ids 与可选的 user_profiles_json 即可热生效；如需群聊免 @ 连续追问，可按需开启 followup_enable 及可选的轻量意图门禁。无需关闭 unique_session，也不修改 AstrBot 核心配置。
+version: v0.2.0
 author: local
 repo: ""
 ```
@@ -328,10 +460,11 @@ repo: ""
 
 1. **严禁出现任何真实或看似真实的敏感信息**：
    - 严禁出现真实 32 位十六进制 OpenID（连测试夹具中也禁止构造 32 位纯十六进制字符串，建议统一使用语义化测试 ID，如 `"test_partner_uid_1"`、`"test_known_uid_1"`、`"test_member_uid_1"`，文档中统一使用尖括号占位符）。
-   - 严禁出现真实个人昵称、外号、人设名、真实群号、真实服务器 IP、主机名、绝对部署路径或任何密钥/Token。
+   - 严禁出现真实个人昵称、外号、人设名、真实群号、真实模型提供商 ID、真实服务器 IP、主机名、绝对部署路径或任何密钥/Token。
 2. **标准占位符词汇表**（文档与模板全仓统一）：
    - 用户 ID：`<PARTNER_OPENID>`、`<KNOWN_USER_1_OPENID>`、`<KNOWN_USER_2_OPENID>`、`<MEMBER_OPENID>`
    - 用户称谓：`<PARTNER_NICKNAME>`、`<KNOWN_USER_1_NICKNAME>`、`<KNOWN_USER_1_ALIAS>`、`<KNOWN_USER_1_NOTE>`、`<KNOWN_USER_2_NICKNAME>`、`<KNOWN_USER_2_ALIAS>`、`<MEMBER_NICKNAME>`、`<BOT_DISPLAY_NAME>`
    - 群与平台：`<PLATFORM_ID>`、`<GROUP_ID>`、`<GROUP_ID_A>`、`<GROUP_ID_B>`
+   - 模型提供商：`<FAST_INTENT_PROVIDER_ID>`
    - 环境与部署：`<ASTRBOT_PLUGINS_DIR>`、`<SERVER_HOST>`
-3. **默认配置零预填**：`_conf_schema.json` 中 `partner_ids` 默认值必须为 `[]`，`user_profiles_json` 默认值必须为 `"{}"`，`bot_display_name` 默认值必须为通用中性名称 `"助手"`。
+3. **默认配置零预填**：`_conf_schema.json` 中 `partner_ids` 默认值必须为 `[]`，`user_profiles_json` 默认值必须为 `"{}"`，`bot_display_name` 默认值必须为通用中性名称 `"助手"`，`followup_enable` 与 `followup_intent_gate_enable` 默认值必须为 `false`，`followup_intent_provider_id` 默认值必须为 `""`。

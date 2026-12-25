@@ -11,9 +11,10 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
-CONTRACT_VERSION: Final[str] = "1.1"
+CONTRACT_VERSION: Final[str] = "1.2"
 
 RoleType: TypeAlias = Literal["partner", "known", "member", "bot"]
+FollowupScopeType: TypeAlias = Literal["partner_only", "all"]
 
 DEFAULT_PARTNER_HINT: Final[str] = (
     "当前发言者是你的亲密伴侣（并非普通群友）。"
@@ -91,7 +92,7 @@ class GroupRecord:
 
 @dataclass(frozen=True, slots=True)
 class PluginSettings:
-    """Immutable strongly typed snapshot of the 17 frozen plugin config keys."""
+    """Immutable strongly typed snapshot of the 27 frozen plugin config keys."""
 
     enabled: bool = True
     buffer_max_size: int = 80
@@ -110,9 +111,20 @@ class PluginSettings:
     user_profiles: Mapping[str, UserProfile] = field(default_factory=_empty_user_profiles)
     group_whitelist: tuple[str, ...] = ()
     group_blacklist: tuple[str, ...] = ()
+    followup_enable: bool = False
+    followup_scope: FollowupScopeType = "partner_only"
+    followup_window_seconds: int = 60
+    followup_max_turns: int = 5
+    followup_exclude_prefixes: tuple[str, ...] = ()
+    followup_intent_gate_enable: bool = False
+    followup_intent_provider_id: str = ""
+    followup_intent_context_messages: int = 5
+    followup_intent_timeout_seconds: float = 3.0
+    followup_intent_fallback_allow: bool = False
     partner_id_set: frozenset[str] = field(init=False, repr=False, compare=False)
     group_whitelist_set: frozenset[str] = field(init=False, repr=False, compare=False)
     group_blacklist_set: frozenset[str] = field(init=False, repr=False, compare=False)
+    followup_exclude_prefixes_lower: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.user_profiles, MappingProxyType):
@@ -124,6 +136,11 @@ class PluginSettings:
         object.__setattr__(self, "partner_id_set", frozenset(self.partner_ids))
         object.__setattr__(self, "group_whitelist_set", frozenset(self.group_whitelist))
         object.__setattr__(self, "group_blacklist_set", frozenset(self.group_blacklist))
+        object.__setattr__(
+            self,
+            "followup_exclude_prefixes_lower",
+            tuple(prefix.lower() for prefix in self.followup_exclude_prefixes),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +181,53 @@ class PromptBlocks:
         return ()
 
 
+@dataclass(frozen=True, slots=True)
+class FollowupState:
+    """Per-(group, user) active follow-up sticky window state."""
+
+    last_bot_reply_ts: float
+    consecutive_turns: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class FollowupCandidateInput:
+    """Host-extracted candidate message signals for Stage-1 hard-rule evaluation."""
+
+    group_key: str
+    sender_id: str
+    sender_role: RoleType
+    plain_text: str
+    normalized_text: str
+    has_image: bool = False
+    is_at_or_wake: bool = False
+    is_command: bool = False
+    mentions_other: bool = False
+    mentions_all: bool = False
+    reply_to_other: bool = False
+    bot_self_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class FollowupDecision:
+    """Stage-1 hard-rule follow-up evaluation decision DTO."""
+
+    allowed: bool
+    reason: str
+    needs_intent_gate: bool = False
+    remaining_seconds: float = 0.0
+    consecutive_turns: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class IntentGateDecision:
+    """Stage-2 lightweight LLM intent gate decision DTO."""
+
+    allowed: bool
+    reason: str
+    raw_answer: str = ""
+    used_fallback: bool = False
+
+
 def make_group_key(platform_id: str, group_id: str) -> str:
     """Build the normalized multi-group isolation key ``<platform_id>:<group_id>``.
 
@@ -181,7 +245,12 @@ __all__ = (
     "CONTRACT_VERSION",
     "DEFAULT_MEMBER_HINT",
     "DEFAULT_PARTNER_HINT",
+    "FollowupCandidateInput",
+    "FollowupDecision",
+    "FollowupScopeType",
+    "FollowupState",
     "GroupRecord",
+    "IntentGateDecision",
     "NormalizedMessage",
     "PluginSettings",
     "PromptBlocks",
